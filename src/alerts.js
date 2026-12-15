@@ -23,7 +23,7 @@ export class AlertTracker {
 
     if (!isActive) {
       if (!entry) return null;
-      if (entry.lastSentAt === null) {
+      if (entry.lastSentAt === null && !entry.reported) {
         this.active.delete(key);
         return null;
       }
@@ -36,13 +36,16 @@ export class AlertTracker {
       // The problem came back before its resolve was delivered. For the
       // recipient it never ended, so it continues as the same alert.
       entry.resolving = false;
-      if (entry.signature === signature) {
+      if (entry.signature === signature && entry.lastSentAt !== null) {
         return this.repeatMs > 0 && now - entry.lastSentAt >= this.repeatMs ? 'repeat' : null;
       }
     }
 
     if (!entry || entry.signature !== signature) {
-      this.active.set(key, { since: now, lastSentAt: null, signature });
+      // `reported`: the recipient already heard about an earlier signature of this
+      // problem, so its end has to be reported even if this change never gets through.
+      const reported = entry ? entry.lastSentAt !== null || entry.reported === true : false;
+      this.active.set(key, { since: now, lastSentAt: null, signature, reported });
       return 'fire';
     }
 
@@ -89,6 +92,7 @@ export class AlertTracker {
       lastSentAt: entry.lastSentAt,
       signature: entry.signature ?? '',
       resolving: entry.resolving === true,
+      reported: entry.reported === true,
     }));
   }
 
@@ -106,7 +110,8 @@ export class AlertTracker {
         since: entry.since,
         lastSentAt,
         signature: typeof entry.signature === 'string' ? entry.signature : '',
-        resolving: entry.resolving === true && lastSentAt !== null,
+        resolving: entry.resolving === true && (lastSentAt !== null || entry.reported === true),
+        reported: entry.reported === true,
       });
     }
   }

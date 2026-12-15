@@ -6,10 +6,18 @@ const LEVELS = {
   danger: { color: 'danger', discordColor: 0xa30200, icon: ':rotating_light:' },
 };
 
+// Alerts kept per channel while it cannot be reached; the oldest are dropped first.
+const MAX_PENDING = 100;
+// The channel refuses this payload and always will, so sending it again is pointless.
+const REJECTED_STATUSES = [400, 413, 422];
+
 /**
  * Sends alerts to Slack and/or Discord. In dry-run mode alerts are only logged,
- * which makes it easy to try the monitor without a webhook. `send` resolves to
- * true when the alert was delivered (or logged in dry-run mode) and never throws.
+ * which makes it easy to try the monitor without a webhook. `send` never throws.
+ * It resolves to true when at least one channel has the alert (or it was logged
+ * in dry-run mode). A channel that missed it gets it later from its own queue
+ * (`flushPending`), so the channels that work do not receive it twice. When no
+ * channel has it, nothing is queued: the caller sees false and retries.
  */
 export function createNotifier({
   webhookUrl,
@@ -21,53 +29,97 @@ export function createNotifier({
   logger = console,
   post = axios.post,
 }) {
+  const channels = new Map();
   const slackUrl = slack?.webhookUrl || webhookUrl;
-  const slackTimeout = slack?.timeoutMs || timeoutMs || 10 * 1000;
-  const discordUrl = discord?.webhookUrl;
-  const discordTimeout = discord?.timeoutMs || 10 * 1000;
+  if (slackUrl) addChannel('Slack', slackUrl, slack?.timeoutMs || timeoutMs, buildSlackPayload);
+  if (discord?.webhookUrl) addChannel('Discord', discord.webhookUrl, discord.timeoutMs, buildDiscordPayload);
 
   return {
     async send({ app, title, message, level = 'danger', now = new Date() }) {
       const prefix = dryRun ? '[Notify:dry-run]' : '[Notify]';
       logger.log(`${prefix} ${level.toUpperCase()} [${app}] ${title}: ${message.replace(/\n/g, ' | ')}`);
-      if (dryRun) return true;
+      if (dryRun || channels.size === 0) return true;
 
-      const targets = [];
-      if (slackUrl) {
-        targets.push({
-          name: 'Slack',
-          url: slackUrl,
-          timeout: slackTimeout,
-          payload: buildSlackPayload({ app, title, message, level, now, timezone }),
-        });
+      const alert = { app, title, message, level, at: now.getTime() };
+      const results = await Promise.all([...channels.values()].map(async (channel) => ({ channel, result: await channel.send(alert) })));
+      if (!results.some(({ result }) => result === 'sent')) return false;
+      for (const { channel, result } of results) {
+        if (result === 'failed') channel.enqueue(alert);
       }
-      if (discordUrl) {
-        targets.push({
-          name: 'Discord',
-          url: discordUrl,
-          timeout: discordTimeout,
-          payload: buildDiscordPayload({ app, title, message, level, now, timezone }),
-        });
-      }
+      return true;
+    },
 
-      if (targets.length === 0) return true;
+    /** Tries the queued alerts of every channel again, oldest first. */
+    async flushPending() {
+      await Promise.all([...channels.values()].map((channel) => channel.flush()));
+    },
 
-      const results = await Promise.all(targets.map(async (target) => {
-        try {
-          await post(target.url, target.payload, {
-            timeout: target.timeout,
-            validateStatus: (status) => status >= 200 && status < 300,
-          });
-          return true;
-        } catch (error) {
-          logger.error(`[Error] Failed to send ${target.name} notification "${title}" for ${app}: ${error.message}`);
-          return false;
+    /** Queued alerts by channel name, as plain data for the state file. */
+    exportPending() {
+      return Object.fromEntries([...channels].filter(([, { pending }]) => pending.length > 0).map(([name, { pending }]) => [name, [...pending]]));
+    },
+
+    /** Restores `exportPending` data. Malformed alerts and unknown channels are skipped. */
+    importPending(saved) {
+      if (!saved || typeof saved !== 'object') return;
+      for (const [name, channel] of channels) {
+        if (!Array.isArray(saved[name])) continue;
+        for (const alert of saved[name]) {
+          if (isAlert(alert)) channel.enqueue(alert);
         }
-      }));
-
-      return results.every(Boolean);
+      }
     },
   };
+
+  function addChannel(name, url, timeout = 10 * 1000, buildPayload) {
+    const pending = [];
+    // One request at a time per channel keeps alerts in order, and keeps a check
+    // and a restart watch from sending the same queued alert twice.
+    let queue = Promise.resolve();
+    const serialize = (task) => {
+      const run = queue.then(task);
+      queue = run.catch(() => {});
+      return run;
+    };
+
+    async function attempt(alert) {
+      try {
+        await post(url, buildPayload({ ...alert, now: new Date(alert.at), timezone }), {
+          timeout,
+          validateStatus: (status) => status >= 200 && status < 300,
+        });
+        return 'sent';
+      } catch (error) {
+        logger.error(`[Error] Failed to send ${name} notification "${alert.title}" for ${alert.app}: ${error.message}`);
+        return REJECTED_STATUSES.includes(error.response?.status) ? 'rejected' : 'failed';
+      }
+    }
+
+    async function drain() {
+      while (pending.length > 0) {
+        if (await attempt(pending[0]) === 'failed') return false;
+        pending.shift();
+      }
+      return true;
+    }
+
+    channels.set(name, {
+      pending,
+      flush: () => serialize(drain),
+      // Queued alerts go first. If they still fail, a new one would only wait for another timeout.
+      send: (alert) => serialize(async () => (await drain() ? attempt(alert) : 'failed')),
+      enqueue(alert) {
+        pending.push(alert);
+        if (pending.length <= MAX_PENDING) return;
+        const dropped = pending.shift();
+        logger.error(`[Error] Too many undelivered ${name} notifications. Dropped "${dropped.title}" for ${dropped.app}.`);
+      },
+    });
+  }
+}
+
+function isAlert(value) {
+  return Boolean(value) && ['app', 'title', 'message', 'level'].every((key) => typeof value[key] === 'string') && Number.isFinite(value.at);
 }
 
 export function buildSlackPayload({ app, title, message, level, now, timezone }) {
@@ -99,6 +151,8 @@ export function buildDiscordPayload({ app, title, message, level, now, timezone 
   const { discordColor, icon } = LEVELS[level] || LEVELS.danger;
   return {
     content: `[PM2] ${title}: ${app}`,
+    // An app named @everyone must not ping anyone.
+    allowed_mentions: { parse: [] },
     embeds: [{
       title: truncate(`${icon} [PM2] ${title}`, 256),
       description: truncate(message, 4000),

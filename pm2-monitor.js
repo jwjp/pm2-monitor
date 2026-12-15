@@ -43,12 +43,14 @@ async function main() {
   printSummary(config);
 
   // A one-off run serves no status endpoint, and writing the shared history
-  // or state file would race with a monitor already running under PM2.
+  // or state file would race with a monitor already running under PM2. A dry run
+  // delivers nothing, so saving its alerts as sent would silence the real ones.
+  const persist = !config.runOnce && !config.dryRun;
   const history = config.web.enabled && !config.runOnce
-    ? createHistory({ file: path.resolve(projectDir, config.web.historyFile), maxEntries: config.web.maxHistory, saveIntervalMs: config.web.saveIntervalMs })
+    ? createHistory({ file: persist ? path.resolve(projectDir, config.web.historyFile) : null, maxEntries: config.web.maxHistory, saveIntervalMs: config.web.saveIntervalMs })
     : null;
   await history?.load();
-  const monitorState = !config.runOnce
+  const monitorState = persist
     ? createMonitorState({ file: path.resolve(projectDir, config.state.file), saveIntervalMs: config.state.saveIntervalMs })
     : null;
 
@@ -146,7 +148,7 @@ function printSummary(config) {
   }
   const overrides = [...config.appThresholds.keys()];
   console.log(`- Thresholds: CPU > ${config.thresholds.cpu}%, Memory > ${config.thresholds.memoryMb}MB for ${config.resourceAlertSamples} check(s)${overrides.length > 0 ? `; per app: ${overrides.join(', ')}` : ''}`);
-  console.log(`- Monitor state: ${config.runOnce ? 'not saved (one-off run)' : config.state.file}`);
+  console.log(`- Monitor state: ${config.runOnce || config.dryRun ? 'not saved (dry or one-off run)' : config.state.file}`);
   console.log(`- Alert reminders: ${config.alertRepeatMs > 0 ? `every ${Math.round(config.alertRepeatMs / 60000)} min while a problem lasts` : 'off'}`);
   console.log(`- Excluded apps: ${config.excludedApps.join(', ') || 'none'}`);
   console.log(`- Ignored statuses: ${config.ignoreStatuses.join(', ') || 'none'}`);

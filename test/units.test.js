@@ -109,8 +109,9 @@ test('pm2: cmd.exe messages in the console code page are decoded', async () => {
   assert.equal(typeof await decodeConsoleOutput(cp949, async () => { throw new Error('no chcp'); }), 'string');
 });
 
-test('pm2: empty output is an empty list, garbage is an error', () => {
-  assert.deepEqual(parseJlist('  '), []);
+test('pm2: an empty list is valid, but no output or garbage is an error', () => {
+  assert.deepEqual(parseJlist('[]'), []);
+  assert.throws(() => parseJlist('  '), /no output/);
   assert.throws(() => parseJlist('not json'), /no valid JSON/);
 });
 
@@ -203,6 +204,7 @@ test('notifier: buildDiscordPayload format and color mapping', () => {
     timezone: 'UTC',
   });
   assert.equal(payload.content, '[PM2] High CPU: my-app');
+  assert.deepEqual(payload.allowed_mentions, { parse: [] });
   assert.equal(payload.embeds[0].color, 0xa30200);
   assert.match(payload.embeds[0].title, /\[PM2\] High CPU/);
   assert.equal(payload.embeds[0].description, 'CPU is 95%');
@@ -225,4 +227,69 @@ test('notifier: sends to both Slack and Discord when configured', async () => {
   const ok = await notifier.send({ app: 'test-app', title: 'Test Alert', message: 'testing' });
   assert.equal(ok, true);
   assert.deepEqual(sentUrls, [WEBHOOK, DISCORD_WEBHOOK]);
+});
+
+/** Notifier with both channels; `down` holds the URLs that fail, `posts` the delivered titles. */
+function twoChannels() {
+  const down = new Map();
+  const posts = { [WEBHOOK]: [], [DISCORD_WEBHOOK]: [] };
+  const create = () => createNotifier({
+    slack: { webhookUrl: WEBHOOK },
+    discord: { webhookUrl: DISCORD_WEBHOOK },
+    timezone: 'UTC',
+    logger: silentLogger,
+    post: async (url, payload) => {
+      if (down.has(url)) throw Object.assign(new Error('down'), { response: { status: down.get(url) } });
+      posts[url].push(payload.text ?? payload.content);
+    },
+  });
+  return { down, posts, create };
+}
+
+test('notifier: a channel that missed an alert gets it later, without repeating it elsewhere', async () => {
+  const { down, posts, create } = twoChannels();
+  const notifier = create();
+  down.set(DISCORD_WEBHOOK, 503);
+
+  assert.equal(await notifier.send({ app: 'a', title: 'One', message: 'm' }), true);
+  assert.equal(await notifier.send({ app: 'a', title: 'Two', message: 'm' }), true);
+  await notifier.flushPending();
+  assert.deepEqual(posts[WEBHOOK], ['[PM2] One: a', '[PM2] Two: a']);
+  assert.deepEqual(posts[DISCORD_WEBHOOK], []);
+
+  // The queue survives a restart of the monitor and is delivered in order.
+  const next = create();
+  next.importPending(JSON.parse(JSON.stringify(notifier.exportPending())));
+  next.importPending({ Discord: [null, { app: 'x' }], Teams: [{}] });
+  down.clear();
+  await next.send({ app: 'a', title: 'Three', message: 'm' });
+  assert.deepEqual(posts[DISCORD_WEBHOOK], ['[PM2] One: a', '[PM2] Two: a', '[PM2] Three: a']);
+  assert.deepEqual(next.exportPending(), {});
+});
+
+test('notifier: nothing is queued when every channel fails, or when a channel rejects the payload', async () => {
+  const { down, create } = twoChannels();
+  const notifier = create();
+  down.set(WEBHOOK, 503).set(DISCORD_WEBHOOK, 503);
+  assert.equal(await notifier.send({ app: 'a', title: 'T', message: 'm' }), false);
+  assert.deepEqual(notifier.exportPending(), {});
+
+  down.delete(WEBHOOK);
+  down.set(DISCORD_WEBHOOK, 400);
+  assert.equal(await notifier.send({ app: 'a', title: 'T', message: 'm' }), true);
+  assert.deepEqual(notifier.exportPending(), {});
+});
+
+test('alerts: the end is reported when only an earlier signature was delivered', () => {
+  const tracker = new AlertTracker();
+  tracker.evaluate('k', true, 0, 'stopping');
+  tracker.markSent('k', 0);
+  assert.equal(tracker.evaluate('k', true, 1, 'errored'), 'fire'); // not delivered
+
+  const copy = new AlertTracker();
+  copy.importState(tracker.exportState());
+  assert.equal(copy.evaluate('k', true, 2, 'errored'), 'fire');
+  assert.equal(copy.evaluate('k', false, 3), 'resolve');
+  // Back before the resolve got through: `errored` is still news.
+  assert.equal(copy.evaluate('k', true, 4, 'errored'), 'fire');
 });

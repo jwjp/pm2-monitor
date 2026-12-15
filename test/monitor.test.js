@@ -689,3 +689,23 @@ test('formatDuration renders compact durations', () => {
   assert.equal(formatDuration(125 * MINUTE), '2h 5m');
   assert.equal(formatDuration(120 * MINUTE), '2h');
 });
+
+test('an app excluded since the last run is not reported as removed', async () => {
+  const saved = memoryState();
+  const first = setup({ processes: [proc('api', 0), proc('web', 1)], monitorState: saved });
+  await first.monitor.runCycle();
+
+  const second = setup({ processes: [proc('web', 1)], env: { EXCLUDED_APPS: 'api' }, monitorState: saved });
+  await second.monitor.runCycle();
+  assert.deepEqual(second.titles(), []);
+});
+
+test('the state tells whether the last check could read PM2', async () => {
+  const t = setup({ processes: [proc('api', 0)] });
+  assert.equal(t.monitor.getState().lastCheckOk, null);
+  await t.monitor.runCycle();
+  assert.equal(t.monitor.getState().lastCheckOk, true);
+  t.state.fail = new Error('down');
+  await t.monitor.runCycle();
+  assert.equal(t.monitor.getState().lastCheckOk, false);
+});

@@ -91,12 +91,17 @@ test('metrics: GET /metrics serves prometheus text format', async () => {
       ],
     }],
   };
-  const base = await start({ host: '127.0.0.1', history: customHistory });
+  const base = await start({
+    host: '127.0.0.1', history: customHistory, getState: () => ({ ...getState(), lastCheckOk: false }),
+  });
   const res = await fetch(`${base}/metrics`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/plain/);
   const text = await res.text();
   assert.match(text, /# TYPE pm2_monitor_up gauge/);
+  // Up means the monitor answers, whether or not a check is running right now.
+  assert.match(text, /^pm2_monitor_up 1$/m);
+  assert.match(text, /^pm2_monitor_last_check_success 0$/m);
   assert.match(text, /pm2_monitor_watching_restarts 1/);
   assert.match(text, /pm2_process_status\{app="api",pm_id="0",status="online"\} 1/);
   assert.match(text, /pm2_process_status\{app="worker",pm_id="1",status="errored"\} 0/);

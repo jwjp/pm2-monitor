@@ -63,6 +63,10 @@ export function renderDashboardHtml({ host, port }) {
       background: var(--success);
       box-shadow: 0 0 8px var(--success);
     }
+    .badge-live.warn { background: rgba(245, 158, 11, 0.15); color: var(--warning); }
+    .badge-live.bad { background: rgba(239, 68, 68, 0.15); color: var(--danger); }
+    .badge-live.warn::before { background: var(--warning); box-shadow: none; }
+    .badge-live.bad::before { background: var(--danger); box-shadow: none; }
     .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
     .btn {
       background: var(--card-bg);
@@ -176,7 +180,7 @@ export function renderDashboardHtml({ host, port }) {
     <header>
       <div class="title-group">
         <h1>PM2 Monitor</h1>
-        <span class="badge-live">Live</span>
+        <span class="badge-live warn" id="badge">Connecting</span>
       </div>
       <div class="controls">
         <span id="last-updated">Updating...</span>
@@ -201,6 +205,16 @@ export function renderDashboardHtml({ host, port }) {
       <div class="stat-card">
         <div class="stat-label">Restart Watches</div>
         <div class="stat-value" style="color: var(--warning);" id="stat-watches">-</div>
+      </div>
+    </div>
+
+    <div class="card" id="alerts-card" hidden>
+      <div class="card-header"><span>Open problems</span></div>
+      <div style="overflow-x: auto;">
+        <table>
+          <thead><tr><th>App</th><th>Problem</th><th>Since</th></tr></thead>
+          <tbody id="alerts-tbody"></tbody>
+        </table>
       </div>
     </div>
 
@@ -246,7 +260,7 @@ export function renderDashboardHtml({ host, port }) {
   <script>
     const tokenModal = document.getElementById('token-modal');
     const tokenInput = document.getElementById('token-input');
-    let autoRefreshTimer = null;
+    let tokenDismissed = false;
 
     function getToken() { return localStorage.getItem('pm2_status_token') || ''; }
     function setToken(val) {
@@ -261,13 +275,15 @@ export function renderDashboardHtml({ host, port }) {
 
     async function loadData() {
       try {
-        const [statusRes, healthRes] = await Promise.all([
+        const [statusRes, healthRes, alertsRes] = await Promise.all([
           fetch('/status/latest', { headers: getAuthHeaders() }),
           fetch('/healthz', { headers: getAuthHeaders() }),
+          fetch('/alerts', { headers: getAuthHeaders() }),
         ]);
 
         if (statusRes.status === 401 || healthRes.status === 401) {
-          tokenModal.style.display = 'flex';
+          setBadge('Token required', 'warn');
+          if (!tokenDismissed) tokenModal.style.display = 'flex';
           return;
         }
 
@@ -275,11 +291,45 @@ export function renderDashboardHtml({ host, port }) {
         const health = await healthRes.json();
 
         updateStats(snapshot, health);
+        updateBadge(health);
+        updateAlerts(await alertsRes.json());
         updateTable(snapshot ? snapshot.processes : []);
-        document.getElementById('last-updated').textContent = 'Last check: ' + (health.lastCycleAt ? new Date(health.lastCycleAt).toLocaleTimeString() : 'None');
+        document.getElementById('last-updated').textContent = 'Last successful check: ' + formatWhen(health.lastCycleAt) + (health.nextCheckAt ? ' · next: ' + formatWhen(health.nextCheckAt) : '');
       } catch (err) {
+        setBadge('Monitor unreachable', 'bad');
         document.getElementById('last-updated').textContent = 'Fetch failed: ' + err.message;
       }
+    }
+
+    function formatWhen(iso) {
+      if (!iso) return 'none';
+      const date = new Date(iso);
+      return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString() : date.toLocaleString();
+    }
+
+    function setBadge(text, kind) {
+      const badge = document.getElementById('badge');
+      badge.textContent = text;
+      badge.className = 'badge-live ' + kind;
+    }
+
+    // The table shows the last snapshot that could be read, which may be old.
+    function updateBadge(health) {
+      if (health.lastCheckOk === false) setBadge('PM2 unreadable · old data', 'bad');
+      else if (!health.deliveryOk) setBadge('Alerts not delivered', 'bad');
+      else if (!health.lastCycleAt || Date.now() - new Date(health.lastCycleAt) > 5 * 60 * 1000) setBadge('Waiting for next check', 'warn');
+      else setBadge('Live', '');
+    }
+
+    function updateAlerts(data) {
+      const rows = [
+        ...data.alerts.map(a => [a.app + (a.pm_id === null ? '' : ' #' + a.pm_id), a.type + (a.detail ? ': ' + a.detail : '') + (a.delivered ? '' : ' (not delivered yet)'), formatWhen(a.since)]),
+        ...data.incidents.map(i => [i.app, i.restarts + ' restart(s), ' + (i.stableSince ? 'up since ' + formatWhen(i.stableSince) : 'not stable yet'), '-']),
+        ...data.muted.map(m => [m.app === '*' ? 'all apps' : m.app, 'muted until ' + formatWhen(m.until), '-']),
+      ];
+      document.getElementById('alerts-card').hidden = rows.length === 0;
+      document.getElementById('alerts-tbody').innerHTML = rows
+        .map(cells => '<tr>' + cells.map(cell => '<td>' + escapeHtml(cell) + '</td>').join('') + '</tr>').join('');
     }
 
     function updateStats(snapshot, health) {
@@ -319,7 +369,7 @@ export function renderDashboardHtml({ host, port }) {
 
         return \`<tr>
           <td><span class="app-name">\${escapeHtml(p.name)}</span><span class="app-id">#\${p.pm_id}</span></td>
-          <td><span class="status-badge \${statusClass}">\${p.status}</span></td>
+          <td><span class="status-badge \${statusClass}">\${escapeHtml(p.status)}</span></td>
           <td>\${p.restarts > 0 ? '<strong style="color:var(--warning)">' + p.restarts + '</strong>' : '0'}</td>
           <td>
             \${p.cpu !== null ? p.cpu + '%' : 'unknown'}
@@ -341,9 +391,10 @@ export function renderDashboardHtml({ host, port }) {
       tokenInput.value = getToken();
       tokenModal.style.display = 'flex';
     };
-    document.getElementById('token-cancel').onclick = () => { tokenModal.style.display = 'none'; };
+    document.getElementById('token-cancel').onclick = () => { tokenDismissed = true; tokenModal.style.display = 'none'; };
     document.getElementById('token-save').onclick = () => {
       setToken(tokenInput.value.trim());
+      tokenDismissed = false;
       tokenModal.style.display = 'none';
       loadData();
     };

@@ -709,3 +709,122 @@ test('the state tells whether the last check could read PM2', async () => {
   await t.monitor.runCycle();
   assert.equal(t.monitor.getState().lastCheckOk, false);
 });
+
+test('many alerts of one kind in a check are sent as one message and resolve as one', async () => {
+  const apps = (status) => Array.from({ length: 6 }, (_, i) => proc(`app${i}`, i, { status }));
+  const t = setup({ processes: apps('errored') });
+  t.state.deliver = false;
+  await t.monitor.runCycle();
+  t.state.deliver = true;
+  await t.monitor.runCycle(); // an undelivered group is retried
+  await t.monitor.runCycle();
+  assert.deepEqual(t.titles(), ['Process Status Alert', 'Process Status Alert']);
+  assert.equal(t.sent[1].app, '6 app(s)');
+  assert.match(t.sent[1].message, /^6 alerts in this check:\n- app0: Instance `0` has status `errored`/);
+
+  t.state.processes = apps('online');
+  await t.monitor.runCycle();
+  assert.deepEqual(t.titles().slice(2), ['Process Back Online']);
+  assert.deepEqual(t.monitor.getAlerts().alerts, []);
+});
+
+test('alerts up to ALERT_GROUP_THRESHOLD, or with it off, are sent one by one', async () => {
+  const processes = Array.from({ length: 6 }, (_, i) => proc(`app${i}`, i, { status: 'errored' }));
+  const atLimit = setup({ processes, env: { ALERT_GROUP_THRESHOLD: '6' } });
+  await atLimit.monitor.runCycle();
+  assert.equal(atLimit.sent.length, 6);
+  const off = setup({ processes, env: { ALERT_GROUP_THRESHOLD: '0' } });
+  await off.monitor.runCycle();
+  assert.equal(off.sent.length, 6);
+});
+
+test('grouped restarts are still watched and confirmed per app', async () => {
+  const apps = (restarts) => Array.from({ length: 6 }, (_, i) => proc(`app${i}`, i, { restarts }));
+  const t = setup({ processes: apps(0) });
+  await t.monitor.runCycle();
+  t.state.processes = apps(1);
+  await t.monitor.runCycle();
+  await t.monitor.idle();
+  assert.deepEqual(t.titles(), ['Process Restart Detected', ...Array(6).fill('Restart Successful')]);
+});
+
+test('usage hovering around the threshold is one alert, cleared below RESOURCE_CLEAR_PERCENT', async () => {
+  const t = setup();
+  for (const cpu of [81, 81, 79, 81, 73, 79]) {
+    t.state.processes = [proc('api', 0, { cpu })];
+    await t.monitor.runCycle();
+  }
+  assert.deepEqual(t.titles(), ['High CPU Usage']);
+
+  t.advance(30 * 60 * 1000);
+  await t.monitor.runCycle();
+  assert.match(t.sent[1].message, /`79%` \(threshold 80%, clears at 72%\)/);
+
+  t.state.processes = [proc('api', 0, { cpu: 72 })];
+  await t.monitor.runCycle();
+  assert.equal(t.titles().at(-1), 'CPU Usage Back to Normal');
+});
+
+test('a muted app sends nothing, and what is still wrong afterwards is reported', async () => {
+  const t = setup({ processes: [proc('api', 0), proc('web', 1), proc('old', 2)] });
+  await t.monitor.runCycle();
+  const until = t.state.clock + 10 * 60 * 1000;
+  t.state.muted = new Map([['api', until], ['old', until]]);
+
+  t.state.processes = [proc('api', 0, { restarts: 1 }), proc('web', 1, { status: 'errored' })];
+  await t.monitor.runCycle();
+  t.state.processes = [proc('api', 0, { restarts: 1, status: 'errored' }), proc('web', 1, { status: 'errored' })];
+  await t.monitor.runCycle();
+  assert.deepEqual(t.sent.map((alert) => alert.app), ['web']);
+  assert.deepEqual(t.monitor.getAlerts().muted.map((m) => m.app), ['api', 'old']);
+
+  t.advance(10 * 60 * 1000);
+  await t.monitor.runCycle();
+  assert.deepEqual(t.sent.slice(1).map((alert) => `${alert.app}: ${alert.title}`), ['api: Process Status Alert', 'old: App Removed']);
+});
+
+test('muting an app during its restart watch defers the outcome', async () => {
+  const t = setup({ processes: [proc('api', 0)] });
+  await t.monitor.runCycle();
+  t.state.processes = [proc('api', 0, { restarts: 1 })];
+  t.state.beforePoll = () => { t.state.muted = new Map([['api', t.state.clock + 60000]]); };
+  await t.monitor.runCycle();
+  await t.monitor.idle();
+  assert.deepEqual(t.titles(), ['Process Restart Detected']);
+
+  t.advance(60000);
+  await t.monitor.runCycle();
+  assert.deepEqual(t.titles(), ['Process Restart Detected', 'App Recovered']);
+});
+
+test('muting all apps also covers PM2 failures', async () => {
+  const t = setup({ processes: [proc('api', 0)] });
+  t.state.muted = new Map([['*', t.state.clock + 60000]]);
+  t.state.fail = new Error('updating');
+  await t.monitor.runCycle();
+  assert.deepEqual(t.titles(), []);
+  t.advance(60000);
+  await t.monitor.runCycle();
+  assert.deepEqual(t.titles(), ['Monitoring Failed']);
+});
+
+test('the heartbeat pauses while alerts reach no channel, when enabled', async () => {
+  const run = async (env) => {
+    const t = setup({ deliver: false, env, processes: [proc('api', 0, { status: 'errored' })] });
+    for (let i = 0; i < 4; i += 1) await t.monitor.runCycle();
+    return t;
+  };
+  assert.equal((await run({})).state.pings, 4);
+  const t = await run({ HEARTBEAT_PAUSE_AFTER_FAILURES: '2' });
+  assert.equal(t.state.pings, 1);
+  t.state.deliver = true;
+  await t.monitor.runCycle();
+  assert.equal(t.state.pings, 2);
+});
+
+test('open alerts are listed with their app, even with separators in the name', async () => {
+  const t = setup({ processes: [proc('a#1::b', 7, { status: 'errored' })] });
+  await t.monitor.runCycle();
+  const [alert] = t.monitor.getAlerts().alerts;
+  assert.deepEqual([alert.app, alert.pm_id, alert.type, alert.detail, alert.delivered], ['a#1::b', 7, 'status', 'errored', true]);
+});

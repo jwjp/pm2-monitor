@@ -54,6 +54,11 @@ export function createNotifier({
       await Promise.all([...channels.values()].map((channel) => channel.flush()));
     },
 
+    /** Delivery counters by channel name, since this process started. */
+    getStats() {
+      return Object.fromEntries([...channels].map(([name, { stats, pending }]) => [name, { ...stats, pending: pending.length }]));
+    },
+
     /** Queued alerts by channel name, as plain data for the state file. */
     exportPending() {
       return Object.fromEntries([...channels].filter(([, { pending }]) => pending.length > 0).map(([name, { pending }]) => [name, [...pending]]));
@@ -73,6 +78,7 @@ export function createNotifier({
 
   function addChannel(name, url, timeout = 10 * 1000, buildPayload) {
     const pending = [];
+    const stats = { sent: 0, failed: 0, consecutiveFailures: 0 };
     // One request at a time per channel keeps alerts in order, and keeps a check
     // and a restart watch from sending the same queued alert twice.
     let queue = Promise.resolve();
@@ -88,8 +94,12 @@ export function createNotifier({
           timeout,
           validateStatus: (status) => status >= 200 && status < 300,
         });
+        stats.sent += 1;
+        stats.consecutiveFailures = 0;
         return 'sent';
       } catch (error) {
+        stats.failed += 1;
+        stats.consecutiveFailures += 1;
         logger.error(`[Error] Failed to send ${name} notification "${alert.title}" for ${alert.app}: ${error.message}`);
         return REJECTED_STATUSES.includes(error.response?.status) ? 'rejected' : 'failed';
       }
@@ -105,6 +115,7 @@ export function createNotifier({
 
     channels.set(name, {
       pending,
+      stats,
       flush: () => serialize(drain),
       // Queued alerts go first. If they still fail, a new one would only wait for another timeout.
       send: (alert) => serialize(async () => (await drain() ? attempt(alert) : 'failed')),

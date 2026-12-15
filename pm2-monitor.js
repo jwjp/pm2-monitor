@@ -9,22 +9,25 @@
  *   node pm2-monitor.js              run on the configured schedule
  *   node pm2-monitor.js --once       run one check and exit
  *   node pm2-monitor.js --dry-run    log alerts instead of sending them to Slack
+ *   node pm2-monitor.js mute <app|all> <10m|2h|1d>, unmute <app|all>, mutes
+ *                                    silence apps in the running monitor, e.g. for a deploy
  */
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import cron from 'node-cron';
-import { loadConfig, isLoopbackHost } from './src/config.js';
-import { listPm2Processes } from './src/pm2.js';
+import { loadConfig, isLoopbackHost, isValidTimezone } from './src/config.js';
+import { listPm2Processes, shareInFlight } from './src/pm2.js';
 import { createWindowsUsageReader } from './src/usage.js';
-import { createNotifier } from './src/notifier.js';
+import { createNotifier, formatTime } from './src/notifier.js';
 import { createHistory } from './src/history.js';
 import { createMonitorState } from './src/state.js';
 import { createMonitor } from './src/monitor.js';
 import { createStatusServer } from './src/server.js';
 import { createHeartbeat } from './src/heartbeat.js';
 import { readLogTail } from './src/logs.js';
+import { MUTE_COMMANDS, createMuteStore, runMuteCommand } from './src/mutes.js';
 
 // Load .env next to this script, so it works whatever the working directory is.
 // Relative paths in settings (STATUS_LOG_FILE) are resolved the same way.
@@ -32,7 +35,17 @@ const projectDir = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(projectDir, '.env'), quiet: true });
 
 async function main() {
-  const { config, errors, warnings } = loadConfig(process.env, process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const { config, errors, warnings } = loadConfig(process.env, args);
+
+  // Before the configuration check: muting needs no webhook, only the file.
+  const muteStore = createMuteStore({ file: path.resolve(projectDir, config.muteFile) });
+  if (MUTE_COMMANDS.includes(args[0])) {
+    const timezone = isValidTimezone(config.timezone) ? config.timezone : undefined;
+    process.exitCode = await runMuteCommand(args, { store: muteStore, formatTime: (date) => formatTime(date, timezone) });
+    return;
+  }
+
   if (errors.length > 0) {
     console.error('Invalid configuration:');
     for (const error of errors) console.error(`  - ${error}`);
@@ -58,7 +71,8 @@ async function main() {
 
   const monitor = createMonitor({
     config,
-    listProcesses: () => listPm2Processes(config, { usageReader }),
+    listProcesses: shareInFlight(() => listPm2Processes(config, { usageReader })),
+    mutes: muteStore,
     notifier: createNotifier({
       slack: config.slack,
       discord: config.discord,
@@ -81,13 +95,15 @@ async function main() {
     return;
   }
 
-  const server = config.web.enabled ? startServer(config, history, monitor) : null;
+  let task = null;
+  const getState = () => ({ ...monitor.getState(), nextCheckAt: task?.getNextRun()?.toISOString() ?? null });
+  const server = config.web.enabled ? startServer(config, history, { getState, getAlerts: monitor.getAlerts }) : null;
 
   // With no state file this only records restart counts. A saved file continues
   // open alerts and reports restarts that happened while this process was down.
   await monitor.runCycle();
   const runScheduled = () => monitor.runCycle().catch((error) => console.error(`[Error] Check failed: ${error.stack || error.message}`));
-  const task = cron.schedule(config.schedule, runScheduled, { timezone: config.timezone, name: 'pm2-monitor' });
+  task = cron.schedule(config.schedule, runScheduled, { timezone: config.timezone, name: 'pm2-monitor' });
   const next = task.getNextRun();
   console.log(`[Info] Next scheduled check: ${next ? next.toISOString() : 'none'}`);
 
@@ -121,9 +137,9 @@ async function main() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-function startServer(config, history, monitor) {
+function startServer(config, history, { getState, getAlerts }) {
   const { host, port, token } = config.web;
-  const server = createStatusServer({ host, port, token, history, getState: monitor.getState });
+  const server = createStatusServer({ host, port, token, history, getState, getAlerts });
 
   server.on('error', (error) => {
     console.error(`[Error] Status server failed: ${error.message}`);

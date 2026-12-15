@@ -52,7 +52,7 @@ test('a non-loopback host requires a token', async () => {
   const health = await fetch(`${base}/healthz`);
   assert.equal(health.status, 200);
   // App names are not shown to clients that cannot read /status.
-  assert.deepEqual(await health.json(), { ok: true, lastCycleAt: null, running: false });
+  assert.deepEqual(await health.json(), { ok: true, lastCycleAt: null, running: false, deliveryOk: true });
 });
 
 test('healthz lists watched apps for authorized clients', async () => {
@@ -91,8 +91,12 @@ test('metrics: GET /metrics serves prometheus text format', async () => {
       ],
     }],
   };
+  let lastCheckOk = true;
   const base = await start({
-    host: '127.0.0.1', history: customHistory, getState: () => ({ ...getState(), lastCheckOk: false }),
+    host: '127.0.0.1',
+    history: customHistory,
+    getState: () => ({ ...getState(), lastCheckOk }),
+    getAlerts: () => ({ alerts: [{}, {}], channels: { Slack: { sent: 3, failed: 1, consecutiveFailures: 1, pending: 2 } } }),
   });
   const res = await fetch(`${base}/metrics`);
   assert.equal(res.status, 200);
@@ -101,12 +105,22 @@ test('metrics: GET /metrics serves prometheus text format', async () => {
   assert.match(text, /# TYPE pm2_monitor_up gauge/);
   // Up means the monitor answers, whether or not a check is running right now.
   assert.match(text, /^pm2_monitor_up 1$/m);
-  assert.match(text, /^pm2_monitor_last_check_success 0$/m);
+  assert.match(text, /^pm2_monitor_last_check_success 1$/m);
+  assert.match(text, /^pm2_monitor_open_alerts 2$/m);
+  assert.match(text, /^pm2_monitor_notifications_total\{channel="Slack",result="failed"\} 1$/m);
+  assert.match(text, /^pm2_monitor_notifications_pending\{channel="Slack"\} 2$/m);
   assert.match(text, /pm2_monitor_watching_restarts 1/);
   assert.match(text, /pm2_process_status\{app="api",pm_id="0",status="online"\} 1/);
   assert.match(text, /pm2_process_status\{app="worker",pm_id="1",status="errored"\} 0/);
   assert.match(text, /pm2_process_cpu_percent\{app="api",pm_id="0"\} 15\.5/);
   assert.match(text, /pm2_process_restarts_total\{app="api",pm_id="0"\} 2/);
+
+  // After a failed check the snapshot is old, so its values are left out.
+  lastCheckOk = false;
+  const stale = await (await fetch(`${base}/metrics`)).text();
+  assert.match(stale, /^pm2_monitor_last_check_success 0$/m);
+  assert.doesNotMatch(stale, /pm2_process_/);
+  assert.equal((await (await fetch(`${base}/healthz`)).json()).deliveryOk, false);
 });
 
 test('metrics: requires token when configured on non-loopback', async () => {
@@ -114,4 +128,19 @@ test('metrics: requires token when configured on non-loopback', async () => {
   assert.equal((await fetch(`${base}/metrics`)).status, 401);
   const ok = await fetch(`${base}/metrics`, { headers: { Authorization: 'Bearer s3cret' } });
   assert.equal(ok.status, 200);
+});
+
+test('alerts: GET /alerts needs the same authorization as /status', async () => {
+  const getAlerts = () => ({ alerts: [{ app: 'api' }], incidents: [], muted: [], channels: {} });
+  const open = await start({ host: '127.0.0.1', getAlerts });
+  assert.deepEqual((await (await fetch(`${open}/alerts`)).json()).alerts, [{ app: 'api' }]);
+  const closed = await start({ host: '0.0.0.0', getAlerts });
+  assert.equal((await fetch(`${closed}/alerts`)).status, 401);
+});
+
+test('dashboard: the page may not be framed or load anything from elsewhere', async () => {
+  const base = await start({ host: '127.0.0.1' });
+  const policy = (await fetch(`${base}/`)).headers.get('content-security-policy');
+  assert.match(policy, /default-src 'none'/);
+  assert.match(policy, /frame-ancestors 'none'/);
 });

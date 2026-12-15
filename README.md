@@ -106,8 +106,8 @@ channels do not receive it twice.
 
 When more than `ALERT_GROUP_THRESHOLD` alerts with the same title come up in one
 check, they are sent as one message that lists the first line of each, without
-log excerpts. Results of restart checks (Restart Successful / Failed) are always
-sent per app.
+log excerpts. Apps that restart together are also watched together, so `pm2
+restart all` ends in one "Restart Successful" instead of one per app.
 
 An open CPU or memory alert clears at `RESOURCE_CLEAR_PERCENT` of its threshold
 (72% for a threshold of 80%), so usage hovering around the threshold does not
@@ -310,6 +310,11 @@ curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
 
+## Upgrading from 3.4
+
+- **Results of restart checks are grouped too**, when more than
+  `ALERT_GROUP_THRESHOLD` apps that restarted together finish together.
+
 ## Upgrading from 3.3
 
 Nothing to change. Extra channels, `ALERT_ROUTES`, `BUSINESS_HOURS` and
@@ -415,6 +420,7 @@ named `WEBHOOK_URL` (or one starting with `WEBHOOK_URL_`, `SLACK_WEBHOOK_URL_` o
 npm install
 npm test            # unit and integration tests, no PM2 or Slack needed
 npm run dry-run     # one real check against the local PM2, alerts printed only
+PM2_BIN=pm2 npm run test:pm2   # full run under a real PM2 (stop your own PM2 first on Windows)
 ```
 
 See [AGENTS.md](AGENTS.md) for the architecture, design rules and how to test
@@ -440,6 +446,7 @@ src/dashboard.js   self-contained HTML dashboard
 src/mutes.js       mute commands and the mute file
 src/server.js      /healthz, /status, /alerts, /metrics and dashboard endpoints
 test/              tests (npm test)
+integration/       test against a real PM2 (npm run test:pm2)
 ```
 
 ## Security notes

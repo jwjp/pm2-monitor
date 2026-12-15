@@ -23,13 +23,14 @@ npm install
 npm test            # node --test, runs test/*.test.js (no PM2 or Slack needed)
 npm run check       # syntax check of the entry point + tests
 npm run dry-run     # one check against the local PM2; alerts are only logged
+PM2_BIN=... npm run test:pm2   # the monitor under a real PM2, about 1.5 minutes
 npm run once        # one check, alerts really sent to Slack
 npm start           # pm2 start ecosystem.config.cjs
 ```
 
 Run `npm test` after every change. All tests must pass before committing.
 CI (`.github/workflows/test.yml`) runs `npm run check` on Linux and Windows
-for every supported Node version.
+for every supported Node version, and `npm run test:pm2` with real PM2 versions.
 
 ## Layout
 
@@ -62,6 +63,7 @@ src/server.js      createStatusServer({...}): /healthz, /status, /alerts, /metri
 test/helpers.js    setup(): monitor with fake PM2 state, clock, sleep and notifier.
                    memoryState() stands in for the state file
 test/entry.test.js starts pm2-monitor.js with a fake PM2 executable
+integration/pm2.mjs runs the monitor under a real PM2 and checks what a webhook receives
 test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
                    usage reader, history and monitor-state persistence, log tail
                    and heartbeat (operations.test.js)
@@ -92,7 +94,9 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
    count (e.g. after `pm2 reset`) resets the baseline without alerting. A
    saved baseline is compared on the next process start, so restarts during
    downtime are reported.
-4. **Restart watches** (`watchRestart`) poll every `recheck.intervalMs` up to
+4. **Restart watches** (`watchRestarts`) cover all apps that restarted in one
+   check, so their results can be grouped; each app leaves the watch with its
+   own result. They poll every `recheck.intervalMs` up to
    `recheck.maxAttempts` times. Success requires every instance `online` *and*
    no new restarts since the previous poll. `errored` fails immediately. While
    a watch runs, `checkInstances` skips that app so it is not reported twice.
@@ -240,8 +244,14 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
   provides error logs (give the process an `errLogPath`), and `t.state.pings`
   counts heartbeats. Pass `monitorState: memoryState()` to continue a second
   `setup()` from the first monitor's saved alerts and baselines.
-- To check against a **real PM2 without touching the user's PM2**, install PM2
-  in a temporary directory and isolate its daemon with `PM2_HOME`:
+- `integration/pm2.mjs` covers the main flows with a **real PM2**. Run it after
+  changing `src/pm2.js`, `src/usage.js`, restart watches or shutdown.
+- To try something by hand **without touching the user's PM2**, install PM2 in a
+  temporary directory and isolate its daemon with `PM2_HOME`. **On Windows this
+  does not isolate anything**: PM2 always uses the pipe `\\.\pipe\rpc.sock`, so
+  every command, `kill` included, reaches a daemon that is already running.
+  Check that none is, or use Docker or WSL. Any PM2 command, even `--version`,
+  can start a daemon:
 
   ```bash
   mkdir /tmp/pm2env && cd /tmp/pm2env && npm init -y && npm install pm2@6

@@ -720,7 +720,7 @@ test('many alerts of one kind in a check are sent as one message and resolve as 
   await t.monitor.runCycle();
   assert.deepEqual(t.titles(), ['Process Status Alert', 'Process Status Alert']);
   assert.equal(t.sent[1].app, '6 app(s)');
-  assert.match(t.sent[1].message, /^6 alerts in this check:\n- app0: Instance `0` has status `errored`/);
+  assert.match(t.sent[1].message, /^6 alerts at once:\n- app0: Instance `0` has status `errored`/);
 
   t.state.processes = apps('online');
   await t.monitor.runCycle();
@@ -738,14 +738,19 @@ test('alerts up to ALERT_GROUP_THRESHOLD, or with it off, are sent one by one', 
   assert.equal(off.sent.length, 6);
 });
 
-test('grouped restarts are still watched and confirmed per app', async () => {
+test('apps that restart together are confirmed together, with one poll for all', async () => {
   const apps = (restarts) => Array.from({ length: 6 }, (_, i) => proc(`app${i}`, i, { restarts }));
   const t = setup({ processes: apps(0) });
   await t.monitor.runCycle();
   t.state.processes = apps(1);
+  let polls = 0;
+  t.state.beforePoll = () => { polls += 1; };
   await t.monitor.runCycle();
   await t.monitor.idle();
-  assert.deepEqual(t.titles(), ['Process Restart Detected', ...Array(6).fill('Restart Successful')]);
+  assert.deepEqual(t.titles(), ['Process Restart Detected', 'Restart Successful']);
+  assert.equal(polls, 1);
+  assert.match(t.sent[1].message, /^6 alerts at once:\n- app0: 'app0' is stable/);
+  assert.equal(t.sent[1].severity, 'warning');
 });
 
 test('usage hovering around the threshold is one alert, cleared below RESOURCE_CLEAR_PERCENT', async () => {
@@ -876,4 +881,35 @@ test('steady memory growth is reported once and closed when the process restarts
   t.state.processes = [proc('leak', 0, { memory: 100, pid: 5 }), proc('fine', 1)];
   await t.monitor.runCycle();
   assert.equal(t.titles().at(-1), 'Memory Growth Stopped');
+});
+
+test('each app leaves a shared restart watch with its own result', async () => {
+  const t = setup({ processes: [proc('good', 0), proc('slow', 1), proc('bad', 2)] });
+  await t.monitor.runCycle();
+  t.state.processes = [proc('good', 0, { restarts: 1 }), proc('slow', 1, { restarts: 1, status: 'launching' }), proc('bad', 2, { restarts: 1, status: 'errored' })];
+  const watching = [];
+  t.state.beforePoll = () => {
+    watching.push(t.monitor.getState().watchingRestarts);
+    if (watching.length === 3) t.state.processes = t.state.processes.map((p) => (p.name === 'slow' ? { ...p, status: 'online' } : p));
+  };
+  await t.monitor.runCycle();
+  await t.monitor.idle();
+
+  assert.deepEqual(watching.slice(1), [['slow'], ['slow']]);
+  assert.deepEqual(t.sent.slice(3).map((alert) => `${alert.app}: ${alert.title}`), ['good: Restart Successful', 'bad: Restart Failed', 'slow: Restart Successful']);
+  assert.deepEqual(t.monitor.getState().watchingRestarts, []);
+});
+
+test('a watch that cannot read PM2 at its last poll reports the apps as failed', async () => {
+  const t = setup({ env: { RECHECK_MAX_ATTEMPTS: '2' }, processes: [proc('api', 0)] });
+  await t.monitor.runCycle();
+  t.state.processes = [proc('api', 0, { restarts: 1 })];
+  t.state.beforePoll = () => { t.state.fail = new Error('PM2 is gone'); };
+  await t.monitor.runCycle();
+  await t.monitor.idle();
+  assert.deepEqual(t.titles(), ['Process Restart Detected', 'Restart Failed']);
+  assert.match(t.sent[1].message, /Last error: PM2 is gone/);
+  // Nothing was read, so it must not claim that the app left the list.
+  assert.match(t.sent[1].message, /could not be read/);
+  assert.doesNotMatch(t.sent[1].message, /no longer in the PM2 process list/);
 });

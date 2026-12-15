@@ -326,9 +326,10 @@ export function createMonitor({
     for (const [app, restart] of restarted) await handleRestart(batch, app, restart, startedAt);
     await sendBatch(batch);
     // Only now: a watch that finished before its alert was sent would drop the incident as unheard.
-    for (const app of restarted.keys()) {
-      startWatch(app, new Map(processes.filter((p) => p.name === app).map((p) => [p.pm_id, p.restarts])));
-    }
+    startWatch(new Map([...restarted.keys()].map((app) => [
+      app,
+      new Map(processes.filter((p) => p.name === app).map((p) => [p.pm_id, p.restarts])),
+    ])));
 
     return new Set(restarted.keys());
   }
@@ -373,77 +374,106 @@ export function createMonitor({
     }
   }
 
-  function startWatch(app, reference) {
-    if (watches.has(app)) {
+  /** Starts one watch for the apps that restarted in this check. `references`: app -> Map(pm_id -> restarts). */
+  function startWatch(references) {
+    for (const app of [...references.keys()]) {
+      if (!watches.has(app)) continue;
       logger.log(`[Restart] A restart watch for '${app}' is already running.`);
-      return;
+      references.delete(app);
     }
+    if (references.size === 0) return;
 
-    const watch = watchRestart(app, reference)
-      .catch((error) => logger.error(`[Error] Restart watch for '${app}' failed: ${error.message}`))
+    const apps = [...references.keys()];
+    const watch = watchRestarts(references)
+      .catch((error) => logger.error(`[Error] Restart watch for '${apps.join("', '")}' failed: ${error.message}`))
       .finally(async () => {
-        watches.delete(app);
-        // The watch updates the incident after the cycle that started it has
-        // already saved. Persist that outcome too.
+        for (const app of apps) if (watches.get(app) === watch) watches.delete(app);
         await saveState();
       });
-    watches.set(app, watch);
+    for (const app of apps) watches.set(app, watch);
   }
 
   /**
-   * Polls one app after a restart. It counts as recovered when every instance is
+   * Polls apps after a restart. An app counts as recovered when every instance is
    * online and none restarted again during the last interval; it fails when the
    * time limit is reached or an instance enters the terminal `errored` state.
+   * Apps that restarted together are polled together, so their results arrive
+   * in one batch and can be grouped. Each app leaves the watch with its result.
    */
-  async function watchRestart(app, reference) {
+  async function watchRestarts(references) {
     const { intervalMs, maxAttempts } = config.recheck;
-    let instances = [];
-    let extraRestarts = 0;
+    // `instances` is null until PM2 could be read once.
+    const open = new Map([...references].map(([app, reference]) => [app, { reference, instances: null, extraRestarts: 0 }]));
     let lastError = null;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    for (let attempt = 1; attempt <= maxAttempts && open.size > 0; attempt += 1) {
       try {
         await sleep(intervalMs, controller.signal);
       } catch {
         return; // The monitor is shutting down.
       }
 
+      const progress = `Check ${attempt}/${maxAttempts} for '${[...open.keys()].join("', '")}'`;
+      let processes = null;
       try {
-        instances = (await listProcesses()).filter((p) => p.name === app);
+        processes = await listProcesses();
         lastError = null;
       } catch (error) {
         lastError = error;
-        logger.warn(`[Restart] Check ${attempt}/${maxAttempts} for '${app}' failed: ${error.message}`);
-        continue;
+        logger.warn(`[Restart] ${progress} failed: ${error.message}`);
+        if (attempt < maxAttempts) continue;
       }
+      await refreshMutes();
 
-      let newRestarts = 0;
-      for (const p of instances) {
-        newRestarts += Math.max(0, p.restarts - (reference.get(p.pm_id) ?? p.restarts));
-        reference.set(p.pm_id, p.restarts);
-      }
-      extraRestarts += newRestarts;
+      const batch = [];
+      const finished = [];
+      for (const [app, entry] of open) {
+        let newRestarts = 0;
+        if (processes) {
+          entry.instances = processes.filter((p) => p.name === app);
+          for (const p of entry.instances) {
+            newRestarts += Math.max(0, p.restarts - (entry.reference.get(p.pm_id) ?? p.restarts));
+            entry.reference.set(p.pm_id, p.restarts);
+          }
+          entry.extraRestarts += newRestarts;
+          logger.log(`[Restart] Check ${attempt}/${maxAttempts} for '${app}': ${describeInstances(entry.instances)}`);
+        }
 
-      const allHealthy = instances.length > 0 && instances.every(isHealthy);
-      logger.log(`[Restart] Check ${attempt}/${maxAttempts} for '${app}': ${describeInstances(instances)}`);
+        const { instances } = entry;
+        const stable = processes !== null && instances.length > 0 && instances.every(isHealthy) && newRestarts === 0;
+        const failed = !stable && (attempt === maxAttempts || instances?.some((p) => p.status === 'errored'));
+        if (!stable && !failed) continue;
 
-      if (allHealthy && newRestarts === 0) {
-        if (await mutedDuringWatch(app)) return;
-        if (online(instances).length > 0) {
-          await handleRecovered(app, instances);
+        finished.push(app);
+        if (isMuted(app)) {
+          // The incident stays open; the first check after the mute reports how the app is doing.
+          logger.log(`[Restart] '${app}' was muted during its restart watch. Ending the watch.`);
+        } else if (failed) {
+          await handleFailed(batch, app, entry, lastError);
+        } else if (online(instances).length > 0) {
+          handleRecovered(batch, app, instances);
         } else {
           // Every instance is in an ignored status, e.g. stopped on purpose after the restart.
           logger.log(`[Restart] '${app}' is ${describeStatuses(instances)} (IGNORE_STATUSES). Ending the watch.`);
           incidents.delete(app);
         }
-        return;
       }
-      if (instances.some((p) => p.status === 'errored')) break;
-    }
 
-    if (await mutedDuringWatch(app)) return;
+      await sendBatch(batch);
+      // Only after the send: a check running meanwhile must leave these apps to the watch.
+      for (const app of finished) {
+        open.delete(app);
+        watches.delete(app);
+      }
+      // The check that started this watch has already saved. Persist the outcome too.
+      if (finished.length > 0) await saveState();
+    }
+  }
+
+  async function handleFailed(batch, app, { instances, extraRestarts }, lastError) {
     const details = [];
-    if (instances.length === 0) details.push('The app is no longer in the PM2 process list.');
+    if (instances === null) details.push('Its status could not be read.');
+    else if (instances.length === 0) details.push('The app is no longer in the PM2 process list.');
     else details.push(`Current status:\n- ${instances.map((p) => `ID ${p.pm_id}: ${p.status}`).join('\n- ')}`);
     if (extraRestarts > 0) details.push(`It restarted ${extraRestarts} more time(s) while being watched.`);
     if (lastError) details.push(`Last error: ${lastError.message}`);
@@ -452,34 +482,28 @@ export function createMonitor({
     const incident = incidents.get(app);
     if (incident && incident.notifiedAt !== null && incident.failureNotifiedAt === incident.notifiedAt) return;
 
-    const failing = instances.filter((p) => !isHealthy(p));
-    const sent = await notify({
-      app,
-      title: 'Restart Failed',
-      message: `'${app}' did not become stable after the restart.\n${details.join('\n')}${await logExcerpt(failing.length > 0 ? failing : instances)}`,
-      level: 'danger',
+    const failing = (instances ?? []).filter((p) => !isHealthy(p));
+    batch.push({
+      alert: {
+        app,
+        title: 'Restart Failed',
+        message: `'${app}' did not become stable after the restart.\n${details.join('\n')}${await logExcerpt(failing.length > 0 ? failing : instances ?? [])}`,
+        level: 'danger',
+      },
+      // Only a delivered failure suppresses later ones, so a failed send is retried.
+      onSent() {
+        if (incident) {
+          incident.failureNotifiedAt = incident.notifiedAt;
+          incident.failureSent = true;
+        }
+        // "Restart Failed" already lists each instance's status. Record it as the
+        // status alert, so the next check does not send "Process Status Alert" for
+        // the same state; reminders and a later status change still go out.
+        for (const p of failing) alerts.adopt(`${instanceKey(p)}::status`, p.status, now());
+        // "Restart Failed" already said the app left the process list; no "App Removed" follows.
+        if (instances?.length === 0) knownApps.delete(app);
+      },
     });
-    // Only a delivered failure suppresses later ones, so a failed send is retried.
-    if (sent && incident) {
-      incident.failureNotifiedAt = incident.notifiedAt;
-      incident.failureSent = true;
-    }
-    // "Restart Failed" already lists each instance's status. Record it as the
-    // status alert, so the next check does not send "Process Status Alert" for
-    // the same state; reminders and a later status change still go out.
-    if (sent) {
-      for (const p of failing) alerts.adopt(`${instanceKey(p)}::status`, p.status, now());
-      // "Restart Failed" already said the app left the process list; no "App Removed" follows.
-      if (instances.length === 0) knownApps.delete(app);
-    }
-  }
-
-  // The incident stays open; the first check after the mute reports how the app is doing.
-  async function mutedDuringWatch(app) {
-    await refreshMutes();
-    if (!isMuted(app)) return false;
-    logger.log(`[Restart] '${app}' was muted during its restart watch. Ending the watch.`);
-    return true;
   }
 
   /**
@@ -489,7 +513,7 @@ export function createMonitor({
    * after is reported as a relapse instead of a new incident. An app that
    * relapsed is reported as recovered only once that period has passed.
    */
-  async function handleRecovered(app, instances, title = 'Restart Successful') {
+  function handleRecovered(batch, app, instances, title = 'Restart Successful') {
     const incident = incidents.get(app);
     if (!incident) return;
     if (incident.stableSince === null) {
@@ -508,29 +532,35 @@ export function createMonitor({
     const settled = stableFor >= config.incidentStableMs;
     if (incident.flapping) {
       if (!settled) return;
-      const sent = await notify({
+      const alert = {
         app,
         severity,
         title: 'App Recovered',
         message: `'${app}' has stayed up for ${formatDuration(stableFor)} after ${incident.restarts} restart(s): ${describeOnline(instances)}.\n(${usageSummary(online(instances))})`,
         level: 'good',
-      });
-      if (sent) closeIncident(app, instances);
+      };
+      batch.push({ alert, onSent: () => closeIncident(app, instances) });
       return;
     }
 
     if (!incident.recoveryAnnounced) {
-      const sent = await notify({
+      const alert = {
         app,
         severity,
         title,
         message: `'${app}' is stable: ${describeOnline(instances)}.\n(${usageSummary(online(instances))})`,
         level: 'good',
-      });
+      };
       // An undelivered recovery keeps the incident open; closeRecoveredIncidents retries it.
-      if (!sent) return;
-      incident.recoveryAnnounced = true;
-      resolveStatusAlerts(instances);
+      batch.push({
+        alert,
+        onSent() {
+          incident.recoveryAnnounced = true;
+          if (settled) closeIncident(app, instances);
+          else resolveStatusAlerts(instances);
+        },
+      });
+      return;
     }
     if (settled) closeIncident(app, instances);
   }
@@ -548,14 +578,16 @@ export function createMonitor({
 
   /** Closes incidents whose watch failed but whose app has since become healthy. */
   async function closeRecoveredIncidents(processes, restartedApps) {
+    const batch = [];
     for (const app of [...incidents.keys()]) {
       if (restartedApps.has(app) || watches.has(app) || isMuted(app)) continue;
       const instances = processes.filter((p) => p.name === app);
       if (!instances.every(isHealthy)) continue;
       // Gone, or only in ignored statuses: nothing is left to recover.
       if (online(instances).length === 0) incidents.delete(app);
-      else await handleRecovered(app, instances, 'App Recovered');
+      else handleRecovered(batch, app, instances, 'App Recovered');
     }
+    await sendBatch(batch);
   }
 
   /**
@@ -761,12 +793,14 @@ function parseConditionKey(key) {
 /** One message for several alerts with the same title: the first line of each. */
 function groupedAlert(items) {
   const apps = [...new Set(items.map((alert) => alert.app))];
-  const { title, level, severity } = items[0];
+  const { title, level } = items[0];
+  // Whoever only takes `danger` must not miss one of these because of the others.
+  const severity = items.some((alert) => (alert.severity ?? (alert.level === 'warning' ? 'warning' : 'danger')) === 'danger') ? 'danger' : 'warning';
   return {
     app: `${apps.length} app(s)`,
     apps,
     title,
-    message: `${items.length} alerts in this check:\n${bulletList(items.map(({ app, message }) => `${app}: ${firstLine(message)}`))}`,
+    message: `${items.length} alerts at once:\n${bulletList(items.map(({ app, message }) => `${app}: ${firstLine(message)}`))}`,
     level,
     severity,
   };

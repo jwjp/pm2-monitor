@@ -54,6 +54,7 @@ src/dashboard.js   renderDashboardHtml({ host, port }): self-contained HTML dash
 src/server.js      createStatusServer({...}): /healthz, /status, /metrics, / and /dashboard
 test/helpers.js    setup(): monitor with fake PM2 state, clock, sleep and notifier.
                    memoryState() stands in for the state file
+test/entry.test.js starts pm2-monitor.js with a fake PM2 executable
 test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
                    usage reader, history and monitor-state persistence, log tail
                    and heartbeat (operations.test.js)
@@ -76,6 +77,8 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
    Call `markSent` / `markResolved` only after a successful send, so failed
    deliveries are retried. The same applies to incidents: "Restart Failed" is
    marked as sent, and an incident closed, only after delivery.
+   A signature change keeps `reported` from the earlier signature, so the end
+   is announced even if the change itself was never delivered.
    Do not reintroduce a plain time-based throttle.
 3. **Restarts are tracked per instance** (`<name>#<pm_id>`) and grouped per app.
    The first check with no saved state only sets the baseline. A lower restart
@@ -137,8 +140,11 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     (including a resolve that has not been delivered), breach streaks,
     incidents, known apps and undelivered "App Removed" entries. Version is
     `1`; anything else is ignored with a warning and the check starts from a
-    baseline. One-off runs pass `state: null` so they cannot race a live
-    monitor. An in-progress restart watch is not resumed after a process
+    baseline. New fields are added without raising the version, so they must
+    be optional on load. One-off runs pass `state: null` so they cannot race a
+    live monitor, and dry runs do too: they would record alerts as sent that
+    nobody received. Apps in `EXCLUDED_APPS` are dropped from the restored
+    app list, so excluding one is not reported as "App Removed". An in-progress restart watch is not resumed after a process
     restart: the next check recovers the incident if the app is healthy, or
     reports status if it is not. Shutdown force-saves before it waits for
     watches, then again after they settle. `STATE_SAVE_INTERVAL_MS` defaults
@@ -148,14 +154,19 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     override cpu, memoryMb, or both for one app name. An omitted field keeps
     the global threshold. The alert text shows the threshold that was used.
 14. **Multi-channel alerts**: `SLACK_WEBHOOK_URL` and `DISCORD_WEBHOOK_URL` can
-    be used individually or together. Delivery succeeds when all configured
-    channels deliver successfully.
+    be used individually or together. `send` returns true once one channel has
+    the alert; a channel that missed it gets it from its own queue, retried by
+    `flushPending` at every check and saved as `outbox` in the monitor state.
+    If no channel has it, nothing is queued and the monitor retries as in
+    rule 2. Never retry through channels that already have the alert.
 
 ## Platform gotchas
 
 - **Windows + PM2**: `pm2` is a `.cmd` shim, so `src/pm2.js` runs it as
   `cmd.exe /d /s /c ""<PM2_BIN>" jlist"` with `windowsVerbatimArguments`. The
   double quoting is deliberate; it keeps `PM2_BIN` paths with spaces working.
+- **Empty `pm2 jlist` output is an error**, not an empty list (PM2 prints `[]`
+  for that). Treating it as a list would report every app as removed.
 - **`pm2 jlist` may print notices** (`[PM2] In-memory PM2 is out-of-date`)
   before the JSON; `parseJlist` handles this. Keep a test for it.
 - **CPU/memory are 0 on recent Windows 11** because PM2's `wmic`-based usage

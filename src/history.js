@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 /**
  * Keeps status snapshots in memory (newest first) and persists them to a JSON
  * file so history survives restarts. The file is rewritten atomically via a
- * temporary file and rename.
+ * temporary file and rename. Without a `file` the history is kept in memory only.
  */
 export function createHistory({ file, maxEntries, saveIntervalMs = 0, now = () => Date.now(), logger = console }) {
   let entries = [];
@@ -13,6 +13,7 @@ export function createHistory({ file, maxEntries, saveIntervalMs = 0, now = () =
 
   return {
     async load() {
+      if (!file) return;
       try {
         const parsed = JSON.parse(await fs.readFile(file, 'utf-8'));
         if (Array.isArray(parsed)) {
@@ -43,7 +44,7 @@ export function createHistory({ file, maxEntries, saveIntervalMs = 0, now = () =
      * at most every `saveIntervalMs`; the shutdown path forces a final save.
      */
     flush({ force = false } = {}) {
-      if (!dirty) return writing;
+      if (!file || !dirty) return writing;
       if (!force && savedAt !== null && now() - savedAt < saveIntervalMs) return writing;
       savedAt = now();
       dirty = false;

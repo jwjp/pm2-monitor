@@ -8,7 +8,7 @@ import { renderDashboardHtml } from './dashboard.js';
  *   GET /                    web dashboard (HTML)
  *   GET /dashboard           web dashboard (HTML)
  *   GET /healthz             liveness plus the time of the last completed check
- *   GET /metrics             Prometheus metrics in openmetrics format
+ *   GET /metrics             metrics in the Prometheus text format
  *   GET /status[?limit=N]    status history, newest first (array)
  *   GET /status/latest       the most recent snapshot, or null
  */
@@ -87,7 +87,7 @@ export function formatPrometheusMetrics({ snapshot, state, now = Date.now() }) {
   const lines = [
     '# HELP pm2_monitor_up 1 if the PM2 monitor is running.',
     '# TYPE pm2_monitor_up gauge',
-    `pm2_monitor_up ${state?.running ? 1 : 0}`,
+    'pm2_monitor_up 1',
     '# HELP pm2_monitor_watching_restarts Current number of apps being watched for stability.',
     '# TYPE pm2_monitor_watching_restarts gauge',
     `pm2_monitor_watching_restarts ${(state?.watchingRestarts || []).length}`,
@@ -99,6 +99,14 @@ export function formatPrometheusMetrics({ snapshot, state, now = Date.now() }) {
       '# HELP pm2_monitor_last_check_timestamp_seconds Epoch timestamp of the last completed check.',
       '# TYPE pm2_monitor_last_check_timestamp_seconds gauge',
       `pm2_monitor_last_check_timestamp_seconds ${timestampSec}`,
+    );
+  }
+
+  if (typeof state?.lastCheckOk === 'boolean') {
+    lines.push(
+      '# HELP pm2_monitor_last_check_success 1 if the last check could read the PM2 process list, 0 if not.',
+      '# TYPE pm2_monitor_last_check_success gauge',
+      `pm2_monitor_last_check_success ${state.lastCheckOk ? 1 : 0}`,
     );
   }
 

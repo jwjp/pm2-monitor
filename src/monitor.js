@@ -36,6 +36,7 @@ export function createMonitor({
   const controller = new AbortController();
   let running = false;
   let lastCycleAt = null;
+  let lastCheckOk = null; // null until the first check of this process has finished
   let stateRestored = false;
 
   const notify = ({ app, title, message, level }) => notifier.send({ app, title, message, level, now: new Date(now()) });
@@ -59,6 +60,8 @@ export function createMonitor({
       incidents: Object.fromEntries(incidents),
       knownApps: Object.fromEntries(knownApps),
       removedApps: Object.fromEntries(removedApps),
+      // Alerts that reached one channel but not another, see src/notifier.js.
+      outbox: notifier.exportPending?.() ?? {},
     };
   }
 
@@ -99,10 +102,15 @@ export function createMonitor({
         if (app && incident) incidents.set(app, incident);
       }
     }
-    knownApps = numberRecord(saved.knownApps);
-    for (const [app, count] of numberRecord(saved.removedApps)) {
-      if (count > 0) removedApps.set(app, count);
+    // An app excluded since the last run is missing from the list on purpose, not removed.
+    const excluded = new Set(config.excludedApps);
+    for (const [app, count] of numberRecord(saved.knownApps)) {
+      if (!excluded.has(app)) knownApps.set(app, count);
     }
+    for (const [app, count] of numberRecord(saved.removedApps)) {
+      if (count > 0 && !excluded.has(app)) removedApps.set(app, count);
+    }
+    notifier.importPending?.(saved.outbox);
     const cycleAt = finiteNumber(saved.lastCycleAt);
     if (cycleAt !== null) lastCycleAt = cycleAt;
     logger.log(`[Info] Restored monitor state: ${alerts.exportState().length} open alert(s), ${incidents.size} incident(s).`);
@@ -142,11 +150,13 @@ export function createMonitor({
     const startedAt = now();
     try {
       await restoreState();
+      await notifier.flushPending?.();
       let processes;
       try {
         processes = await listProcesses();
       } catch (error) {
         logger.error(`[Error] ${error.message}`);
+        lastCheckOk = false;
         await handleCondition(MONITOR_KEY, true, '', (action, since) => ({
           app: 'pm2-monitor',
           title: action === 'repeat' ? 'Monitoring Still Failing' : 'Monitoring Failed',
@@ -174,6 +184,7 @@ export function createMonitor({
         await history.flush();
       }
       lastCycleAt = startedAt;
+      lastCheckOk = true;
       // Before the heartbeat, so a crash while pinging still keeps this check.
       await saveState();
       await heartbeat?.ping();
@@ -550,6 +561,7 @@ export function createMonitor({
     runCycle,
     getState: () => ({
       lastCycleAt: lastCycleAt === null ? null : new Date(lastCycleAt).toISOString(),
+      lastCheckOk,
       running,
       watchingRestarts: [...watches.keys()],
     }),

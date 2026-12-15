@@ -26,7 +26,7 @@ attention, and sends a follow-up when the problem clears.
 - **Built-in Web Dashboard.** A clean, responsive, zero-dependency HTML dashboard
   served at `/` and `/dashboard` showing real-time process statuses, resource
   gauges, and historical snapshots.
-- **Prometheus Metrics.** Exports standard Prometheus / OpenMetrics at `/metrics`
+- **Prometheus Metrics.** Exports metrics in the Prometheus text format at `/metrics`
   for seamless integration with Grafana and Prometheus scrapers.
 - **Error log excerpts** (opt-in, `RESTART_LOG_LINES`): restart alerts show the
   end of the app's PM2 error log, so the crash reason is visible in Slack/Discord.
@@ -86,7 +86,11 @@ The script also accepts `--once` and `--dry-run` directly:
 | Process Status Cleared | An instance with an open status alert moved to a status in `IGNORE_STATUSES` (e.g. `errored` → `stopped`). |
 | App Removed | Every instance of an app left the PM2 process list (`pm2 delete`, or PM2 restarted without it). Its open alerts are closed. Scaling down is not reported. |
 | High CPU / Memory Usage → Back to Normal | Above the threshold for `RESOURCE_ALERT_SAMPLES` checks in a row. |
-| Monitoring Failed → Monitoring Recovered | `pm2 jlist` could not be run or parsed. |
+| Monitoring Failed → Monitoring Recovered | `pm2 jlist` could not be run or parsed, or printed nothing. |
+
+With both Slack and Discord configured, an alert counts as sent once one of them
+has it. The other gets it from a queue (up to 100 alerts, kept in `STATE_FILE`)
+that is retried at every check, so neither channel receives an alert twice.
 
 With `RESTART_LOG_LINES` set, "Process Restart Detected" and "Restart Failed"
 end with the last lines of the instance's PM2 error log (`pm2 logs --err`),
@@ -97,7 +101,7 @@ restarts that happened before the monitor ever ran are not reported. After
 that, the schedule writes `STATE_FILE`. A later start of the monitor,
 including after a crash or `pm2 restart`, compares against that file: restarts
 while it was down are reported, and an alert that is still open is not sent
-again. One-off runs do not read or write the file. A restart watch that was
+again. One-off and dry runs do not read or write the file. A restart watch that was
 in progress is not resumed; the next check sends the recovery if the app is
 healthy, or the usual status alert if it is not.
 
@@ -139,7 +143,7 @@ morning (the alert says since when).
 | `MAX_HISTORY` | `1440` | Number of snapshots to keep. |
 | `STATUS_SAVE_INTERVAL_MS` | `300000` (5 min) | How often the history file is rewritten; `0` saves after every check. Unsaved snapshots are written on shutdown. |
 | `STATUS_TOKEN` | empty | Bearer token for `/status`. Required when `HOST` is not a loopback address. |
-| `STATE_FILE` | `./monitor-state.json` | Alert and incident state. A relative path is relative to the project directory. Not read or written by one-off runs. |
+| `STATE_FILE` | `./monitor-state.json` | Alert and incident state. A relative path is relative to the project directory. Not read or written by one-off or dry runs. |
 | `STATE_SAVE_INTERVAL_MS` | `0` | How often that file is rewritten; `0` saves after every check and after each restart watch. Shutdown always saves. |
 
 ## Heartbeat
@@ -165,15 +169,15 @@ logs show only its origin.
 ```text
 GET /                     Built-in interactive HTML web dashboard
 GET /dashboard            Same as GET /
-GET /healthz              {"ok":true,"lastCycleAt":"…","running":false}  (+ "watchingRestarts" when authorized)
-GET /metrics              Prometheus text metrics (OpenMetrics format)
+GET /healthz              {"ok":true,"lastCycleAt":"…","lastCheckOk":true,"running":false}  (+ "watchingRestarts" when authorized)
+GET /metrics              Metrics in the Prometheus text format
 GET /status[?limit=N]     Status snapshots, newest first (JSON)
 GET /status/latest        The most recent snapshot, or null
 ```
 
 Open `http://localhost:3031` in your browser to view the **Web Dashboard** with real-time status badges, CPU/memory progress meters, and process details. If `STATUS_TOKEN` is set, the dashboard provides a token entry dialog stored in local storage.
 
-`/metrics` outputs standard Prometheus gauges and counters (`pm2_monitor_up`, `pm2_process_status`, `pm2_process_cpu_percent`, `pm2_process_memory_bytes`, `pm2_process_restarts_total`, `pm2_process_uptime_seconds`) for scraping with Prometheus or Grafana Agent.
+`/metrics` outputs standard Prometheus gauges and counters (`pm2_monitor_up`, `pm2_monitor_last_check_success`, `pm2_monitor_last_check_timestamp_seconds`, `pm2_process_status`, `pm2_process_cpu_percent`, `pm2_process_memory_bytes`, `pm2_process_restarts_total`, `pm2_process_uptime_seconds`) for scraping with Prometheus or Grafana Agent.
 
 Each snapshot looks like
 `{"timestamp":"2026-11-12T02:31:00.017Z","processes":[{"pm_id":0,"name":"api","status":"online","restarts":3,"cpu":2,"memory":50,…}]}`.
@@ -186,12 +190,23 @@ By default the endpoint binds to `127.0.0.1`. If you set `HOST=0.0.0.0`, also
 set `STATUS_TOKEN`; otherwise `/status` and `/metrics` answer 401. `/healthz` needs no token,
 but lists the apps under a restart watch (`watchingRestarts`) only to clients
 that may read `/status`. One-off runs (`--once`, `npm run dry-run`) neither
-start the endpoint nor write `status-history.json` or `monitor-state.json`.
+start the endpoint nor write `status-history.json` or `monitor-state.json`. A
+scheduled `--dry-run` serves the endpoint but writes neither file.
 
 ```bash
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit=5
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
+
+## Upgrading from 3.2.0
+
+- **`pm2_monitor_up` is now always 1** while the monitor answers. It used to be 1
+  only while a check was running. To alert on failing checks, use
+  `pm2_monitor_last_check_success` or the age of
+  `pm2_monitor_last_check_timestamp_seconds`.
+- **A scheduled `--dry-run` no longer writes `STATE_FILE` or the history file.**
+  It used to record alerts as sent, so the real monitor kept quiet about them.
+  If you ran one in the live directory, delete `monitor-state.json` once.
 
 ## Upgrading from 3.1
 

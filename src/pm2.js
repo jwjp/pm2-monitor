@@ -129,7 +129,9 @@ function readConsoleCodePage() {
  */
 export function parseJlist(stdout, excludedApps = []) {
   const text = String(stdout ?? '').trim();
-  if (!text) return [];
+  // PM2 prints `[]` for an empty list. No output at all is a failed read; taking
+  // it as an empty list would report every app as removed.
+  if (!text) throw new Error('PM2 returned no output instead of a JSON process list.');
 
   const raw = extractJsonArray(text);
   const excluded = new Set(excludedApps);

@@ -20,7 +20,7 @@ jobs:
         # Every version allowed by "engines" in package.json.
         node: [22, 24, 26]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
@@ -42,7 +42,7 @@ jobs:
           - { os: ubuntu-latest, pm2: 7 }
           - { os: windows-latest, pm2: 7 }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v5
         with:
           node-version: 24

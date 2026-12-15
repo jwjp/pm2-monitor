@@ -28,3 +28,27 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm audit --omit=dev --audit-level=high
+
+  # The unit tests use a fake PM2. This notices when PM2 itself behaves differently.
+  pm2:
+    name: ${{ matrix.os }} / PM2 ${{ matrix.pm2 }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, pm2: 6 }
+          - { os: ubuntu-latest, pm2: 7 }
+          - { os: windows-latest, pm2: 7 }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm install -g pm2@${{ matrix.pm2 }}
+      - run: npm run test:pm2
+        env:
+          PM2_BIN: ${{ runner.os == 'Windows' && 'pm2.cmd' || 'pm2' }}

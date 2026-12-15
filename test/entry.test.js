@@ -56,3 +56,30 @@ test('entry: an app can be muted without a webhook in the environment', async (t
   assert.match(run('mutes').stdout, /^api: muted until/);
   assert.equal(run('mute', 'api').status, 1);
 });
+
+test('entry: settings are read from .env next to the script, and the environment wins', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm2-monitor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  // A copy, so that a developer's own .env is neither read nor changed.
+  const repo = path.dirname(ENTRY);
+  for (const name of ['pm2-monitor.js', 'package.json', 'src']) await fs.cp(path.join(repo, name), path.join(dir, name), { recursive: true });
+  await fs.symlink(path.join(repo, 'node_modules'), path.join(dir, 'node_modules'), 'junction');
+  await fs.writeFile(path.join(dir, '.env'), [
+    '# comment',
+    'WEBHOOK_URL=http://127.0.0.1:9/hook?a=1&b=2',
+    'WEBHOOK_URL_OPS=http://127.0.0.1:9/ops',
+    'ALERT_ROUTES=webhook.ops:apps=api|worker:levels=danger',
+    'CRON_SCHEDULE=* * * * *',
+    'BUSINESS_HOURS=1-5 08:00-20:00',
+    'CPU_THRESHOLD=70',
+    'PM2_BIN="no such pm2"',
+    '',
+  ].join('\r\n'));
+
+  const env = { ...process.env, CPU_THRESHOLD: '60' };
+  for (const name of ['WEBHOOK_URL', 'WEBHOOK_URL_OPS', 'ALERT_ROUTES', 'CRON_SCHEDULE', 'BUSINESS_HOURS', 'PM2_BIN']) delete env[name];
+  const { stdout, stderr } = spawnSync(process.execPath, [path.join(dir, 'pm2-monitor.js'), '--dry-run', '--once'], { cwd: os.tmpdir(), env, encoding: 'utf8' });
+  assert.match(stdout, /Channels: Webhook, Webhook\.ops \(apps api, worker; levels danger\) \(dry run/, stderr);
+  assert.match(stdout, /PM2 binary: no such pm2$/m);
+  assert.match(stdout, /CPU > 60%/);
+});

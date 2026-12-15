@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,4 +42,17 @@ test('entry: a scheduled dry run does not write the state or history file', asyn
   assert.equal(await exited, 0, output);
   assert.match(output, /Process Status Alert/);
   assert.deepEqual((await fs.readdir(dir)).sort(), [path.basename(pm2)]);
+});
+
+test('entry: an app can be muted without a webhook in the environment', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm2-monitor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const env = { ...process.env, MUTE_FILE: path.join(dir, 'mutes.json'), SLACK_WEBHOOK_URL: '', DISCORD_WEBHOOK_URL: '', DRY_RUN: '' };
+  const run = (...args) => spawnSync(process.execPath, [ENTRY, ...args], { env, encoding: 'utf8' });
+
+  const muted = run('mute', 'api', '10m');
+  assert.equal(muted.status, 0, muted.stderr);
+  assert.match(muted.stdout, /Muted 'api' until/);
+  assert.match(run('mutes').stdout, /^api: muted until/);
+  assert.equal(run('mute', 'api').status, 1);
 });

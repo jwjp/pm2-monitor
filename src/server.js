@@ -3,16 +3,25 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { isLoopbackHost } from './config.js';
 import { renderDashboardHtml } from './dashboard.js';
 
+const NO_ALERTS = { alerts: [], incidents: [], muted: [], channels: {} };
+// The page is self-contained: inline code only, requests only to this server, no framing.
+const DASHBOARD_HEADERS = {
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+};
+
 /**
  * HTTP endpoints:
  *   GET /                    web dashboard (HTML)
  *   GET /dashboard           web dashboard (HTML)
  *   GET /healthz             liveness plus the time of the last completed check
  *   GET /metrics             metrics in the Prometheus text format
+ *   GET /alerts              open alerts, incidents, mutes and delivery counters
  *   GET /status[?limit=N]    status history, newest first (array)
  *   GET /status/latest       the most recent snapshot, or null
  */
-export function createStatusServer({ host, port, token, history, getState, logger = console }) {
+export function createStatusServer({ host, port, token, history, getState, getAlerts = () => NO_ALERTS, logger = console }) {
   const server = http.createServer((req, res) => {
     try {
       route(req, res);
@@ -28,7 +37,7 @@ export function createStatusServer({ host, port, token, history, getState, logge
     const url = new URL(req.url || '/', 'http://localhost');
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
-    if (!['/', '/dashboard', '/healthz', '/metrics', '/status', '/status/latest'].includes(path)) {
+    if (!['/', '/dashboard', '/healthz', '/metrics', '/alerts', '/status', '/status/latest'].includes(path)) {
       sendJson(res, 404, { error: 'Not Found' });
       return;
     }
@@ -44,7 +53,8 @@ export function createStatusServer({ host, port, token, history, getState, logge
     if (path === '/healthz') {
       // App names are only shown to clients that may also read /status.
       const { watchingRestarts, ...state } = getState();
-      sendJson(res, 200, { ok: true, ...state, ...(isAuthorized(req) ? { watchingRestarts } : {}) });
+      const deliveryOk = Object.values(getAlerts().channels).every((channel) => channel.consecutiveFailures === 0);
+      sendJson(res, 200, { ok: true, ...state, deliveryOk, ...(isAuthorized(req) ? { watchingRestarts } : {}) });
       return;
     }
     if (!isAuthorized(req)) {
@@ -55,7 +65,11 @@ export function createStatusServer({ host, port, token, history, getState, logge
     if (path === '/metrics') {
       const snapshot = history?.list(1)[0] ?? null;
       const state = getState();
-      sendText(res, 200, formatPrometheusMetrics({ snapshot, state }), 'text/plain; version=0.0.4; charset=utf-8');
+      sendText(res, 200, formatPrometheusMetrics({ snapshot, state, ...getAlerts() }), 'text/plain; version=0.0.4; charset=utf-8');
+      return;
+    }
+    if (path === '/alerts') {
+      sendJson(res, 200, getAlerts());
       return;
     }
     if (path === '/status/latest') {
@@ -83,7 +97,7 @@ export function createStatusServer({ host, port, token, history, getState, logge
   return server;
 }
 
-export function formatPrometheusMetrics({ snapshot, state, now = Date.now() }) {
+export function formatPrometheusMetrics({ snapshot, state, alerts = [], channels = {}, now = Date.now() }) {
   const lines = [
     '# HELP pm2_monitor_up 1 if the PM2 monitor is running.',
     '# TYPE pm2_monitor_up gauge',
@@ -110,7 +124,29 @@ export function formatPrometheusMetrics({ snapshot, state, now = Date.now() }) {
     );
   }
 
-  const processes = snapshot?.processes || [];
+  lines.push(
+    '# HELP pm2_monitor_open_alerts Current number of open alert conditions.',
+    '# TYPE pm2_monitor_open_alerts gauge',
+    `pm2_monitor_open_alerts ${alerts.length}`,
+  );
+  const channelStats = Object.entries(channels);
+  if (channelStats.length > 0) {
+    lines.push(
+      '# HELP pm2_monitor_notifications_total Attempts to send a notification, by channel and result.',
+      '# TYPE pm2_monitor_notifications_total counter',
+      ...channelStats.flatMap(([name, { sent, failed }]) => [
+        `pm2_monitor_notifications_total{channel="${escapeProm(name)}",result="sent"} ${sent}`,
+        `pm2_monitor_notifications_total{channel="${escapeProm(name)}",result="failed"} ${failed}`,
+      ]),
+      '# HELP pm2_monitor_notifications_pending Notifications waiting to be sent to a channel again.',
+      '# TYPE pm2_monitor_notifications_pending gauge',
+      ...channelStats.map(([name, { pending }]) => `pm2_monitor_notifications_pending{channel="${escapeProm(name)}"} ${pending}`),
+    );
+  }
+
+  // After a failed check, or before the first one, the newest snapshot is old.
+  // Leaving its values out makes them absent in Prometheus instead of wrong.
+  const processes = state?.lastCheckOk ? snapshot?.processes || [] : [];
   if (processes.length > 0) {
     lines.push(
       '# HELP pm2_process_status Process online status (1=online, 0=other).',
@@ -188,6 +224,7 @@ function sendText(res, statusCode, text, contentType = 'text/plain; charset=utf-
 
 function sendHtml(res, statusCode, html) {
   res.writeHead(statusCode, {
+    ...DASHBOARD_HEADERS,
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Length': Buffer.byteLength(html),
     'Cache-Control': 'no-store',

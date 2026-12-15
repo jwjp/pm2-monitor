@@ -32,6 +32,10 @@ attention, and sends a follow-up when the problem clears.
   end of the app's PM2 error log, so the crash reason is visible in Slack/Discord.
 - **Heartbeat** (`HEARTBEAT_URL`): an external service such as Healthchecks.io
   or an Uptime Kuma push monitor alerts you when the monitor itself stops.
+- **Mute for deploys** (`npm run mute -- api 10m`): no alerts for planned work;
+  what is still broken when the mute ends is reported.
+- **Mass failures are one message.** More than `ALERT_GROUP_THRESHOLD` alerts of
+  one kind in a check are combined.
 - **Removed apps are reported**, and statuses you do not care about (for
   example `stopped` for apps stopped on purpose) can be ignored.
 - **Dry-run mode** to try the monitor without sending real webhooks.
@@ -68,6 +72,8 @@ take precedence over `.env`, so avoid setting the same variables in
 | `npm start` | Start the monitor under PM2 (`ecosystem.config.cjs`). |
 | `npm run once` | Run one check and exit (exit code 1 if PM2 could not be read). |
 | `npm run dry-run` | Run one check and print alerts instead of sending them. |
+| `npm run mute -- <app\|all> <10m\|2h\|1d>` | Silence an app in the running monitor (at most 7 days). See [Muting](#muting). |
+| `npm run unmute -- <app\|all>` | End a mute early. `node pm2-monitor.js mutes` lists them. |
 | `npm test` | Run the test suite (Node's built-in test runner). |
 | `npm run check` | Syntax check plus tests. |
 | `npm run logs` / `restart` / `stop` | PM2 shortcuts. |
@@ -92,6 +98,15 @@ With both Slack and Discord configured, an alert counts as sent once one of them
 has it. The other gets it from a queue (up to 100 alerts, kept in `STATE_FILE`)
 that is retried at every check, so neither channel receives an alert twice.
 
+When more than `ALERT_GROUP_THRESHOLD` alerts with the same title come up in one
+check, they are sent as one message that lists the first line of each, without
+log excerpts. Results of restart checks (Restart Successful / Failed) are always
+sent per app.
+
+An open CPU or memory alert clears at `RESOURCE_CLEAR_PERCENT` of its threshold
+(72% for a threshold of 80%), so usage hovering around the threshold does not
+alert again and again.
+
 With `RESTART_LOG_LINES` set, "Process Restart Detected" and "Restart Failed"
 end with the last lines of the instance's PM2 error log (`pm2 logs --err`),
 cut to about 1500 characters.
@@ -108,6 +123,20 @@ healthy, or the usual status alert if it is not.
 Checks run only on the `CRON_SCHEDULE`; with the default business-hours
 schedule, a restart overnight is reported at the first check of the next
 morning (the alert says since when).
+
+## Muting
+
+```bash
+npm run mute -- api 10m && pm2 restart api
+```
+
+The running monitor reads the mute at its next check; it needs no restart. While
+an app is muted, its restarts are only logged and its alerts stay as they were.
+After the mute, the next check reports whatever is still wrong, and closes open
+alerts that are fixed. `all` also mutes "Monitoring Failed", for example during
+`pm2 update`. A restart is only covered if a check runs before the mute ends, so
+mute for longer than the interval of `CRON_SCHEDULE`. The app name is not checked;
+make sure it matches `pm2 ls`.
 
 ## Configuration reference
 
@@ -127,11 +156,15 @@ morning (the alert says since when).
 | `MEMORY_THRESHOLD_MB` | `450` | Memory alert threshold in MB. |
 | `APP_THRESHOLDS` | empty | Per-app overrides, comma-separated: `api:cpu=95:memoryMb=1024, worker:memoryMb=200`. `cpu` and `memoryMb` are optional; an omitted one keeps the global threshold. App names cannot contain `:` or `,`. |
 | `RESOURCE_ALERT_SAMPLES` | `2` | Consecutive checks above a threshold before alerting. |
+| `RESOURCE_CLEAR_PERCENT` | `90` | An open CPU/memory alert clears at or below this percentage of its threshold. `100` clears it at the threshold itself. |
+| `ALERT_GROUP_THRESHOLD` | `5` | More alerts of one kind than this in one check are sent as one message; `0` never groups. |
+| `MUTE_FILE` | `./monitor-mutes.json` | File the mute commands write and the monitor reads. A relative path is relative to the project directory. |
 | `ALERT_REPEAT_MS` | `1800000` (30 min) | Reminder interval while a problem lasts; `0` turns reminders off. `THROTTLE_DURATION_MS` is accepted as the old name (values under 5 min are ignored with a warning). |
 | `INCIDENT_STABLE_MS` | `600000` (10 min) | How long an app must stay up after a restart before the incident closes. A restart within this time is reported once as a relapse, and later ones are logged until the app stays up this long. `0` closes the incident at the first success. |
 | `RESTART_LOG_LINES` | `0` (off) | Lines of the app's error log to attach to restart alerts (max 50). Logs can contain secrets and are sent to Slack, so this is off by default. |
 | `HEARTBEAT_URL` | empty | URL requested (GET) after every check that could read PM2. See [Heartbeat](#heartbeat). Not used by dry or one-off runs. |
 | `HEARTBEAT_TIMEOUT_MS` | `10000` | Heartbeat request timeout. |
+| `HEARTBEAT_PAUSE_AFTER_FAILURES` | `0` (off) | Skip the heartbeat after this many checks in a row in which alerts were due but reached no channel. |
 | `RECHECK_INTERVAL_MS` | `5000` | Interval between follow-up checks after a restart (min 1000). |
 | `RECHECK_MAX_ATTEMPTS` | `12` | Number of follow-up checks after a restart. |
 | `SLACK_TIMEOUT_MS` | `10000` | Slack request timeout. |
@@ -164,20 +197,27 @@ a plain "every minute" check would alert every night. Healthchecks.io accepts
 the cron expression and time zone directly. The URL is treated as a secret:
 logs show only its origin.
 
+A revoked webhook is invisible to the channel it belongs to. With
+`HEARTBEAT_PAUSE_AFTER_FAILURES=3`, the heartbeat stops when alerts have reached
+no channel in 3 checks in a row, so the heartbeat service tells you. It resumes
+with the next delivered alert, or when no alert is waiting any more.
+`/healthz` (`deliveryOk`) and `/metrics` also show a single failing channel.
+
 ## Web Dashboard and Endpoints
 
 ```text
 GET /                     Built-in interactive HTML web dashboard
 GET /dashboard            Same as GET /
-GET /healthz              {"ok":true,"lastCycleAt":"…","lastCheckOk":true,"running":false}  (+ "watchingRestarts" when authorized)
+GET /healthz              {"ok":true,"lastCycleAt":"…","lastCheckOk":true,"running":false,"nextCheckAt":"…","deliveryOk":true}  (+ "watchingRestarts" when authorized)
 GET /metrics              Metrics in the Prometheus text format
+GET /alerts               Open alerts, incidents, mutes and delivery counters (JSON)
 GET /status[?limit=N]     Status snapshots, newest first (JSON)
 GET /status/latest        The most recent snapshot, or null
 ```
 
 Open `http://localhost:3031` in your browser to view the **Web Dashboard** with real-time status badges, CPU/memory progress meters, and process details. If `STATUS_TOKEN` is set, the dashboard provides a token entry dialog stored in local storage.
 
-`/metrics` outputs standard Prometheus gauges and counters (`pm2_monitor_up`, `pm2_monitor_last_check_success`, `pm2_monitor_last_check_timestamp_seconds`, `pm2_process_status`, `pm2_process_cpu_percent`, `pm2_process_memory_bytes`, `pm2_process_restarts_total`, `pm2_process_uptime_seconds`) for scraping with Prometheus or Grafana Agent.
+`/metrics` outputs standard Prometheus gauges and counters (`pm2_monitor_up`, `pm2_monitor_last_check_success`, `pm2_monitor_last_check_timestamp_seconds`, `pm2_process_status`, `pm2_process_cpu_percent`, `pm2_process_memory_bytes`, `pm2_process_restarts_total`, `pm2_process_uptime_seconds`, `pm2_monitor_open_alerts`, `pm2_monitor_notifications_total`, `pm2_monitor_notifications_pending`) for scraping with Prometheus or Grafana Agent. The `pm2_process_*` series are left out until the first check has finished and while PM2 cannot be read, so old values are not mistaken for current ones.
 
 Each snapshot looks like
 `{"timestamp":"2026-11-12T02:31:00.017Z","processes":[{"pm_id":0,"name":"api","status":"online","restarts":3,"cpu":2,"memory":50,…}]}`.
@@ -187,7 +227,7 @@ Timestamps are ISO 8601 in UTC; `memory` is in MB. `cpu` and `memory` are
 that case.
 
 By default the endpoint binds to `127.0.0.1`. If you set `HOST=0.0.0.0`, also
-set `STATUS_TOKEN`; otherwise `/status` and `/metrics` answer 401. `/healthz` needs no token,
+set `STATUS_TOKEN`; otherwise `/status`, `/alerts` and `/metrics` answer 401. `/healthz` needs no token,
 but lists the apps under a restart watch (`watchingRestarts`) only to clients
 that may read `/status`. One-off runs (`--once`, `npm run dry-run`) neither
 start the endpoint nor write `status-history.json` or `monitor-state.json`. A
@@ -197,6 +237,15 @@ scheduled `--dry-run` serves the endpoint but writes neither file.
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit=5
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
+
+## Upgrading from 3.2.1
+
+- **More than 5 alerts of one kind in a check are now one message.** Set
+  `ALERT_GROUP_THRESHOLD=0` for one message each.
+- **CPU and memory alerts clear at 90% of the threshold** instead of at the
+  threshold. Set `RESOURCE_CLEAR_PERCENT=100` for the old behavior.
+- `pm2_process_*` metrics are absent while PM2 cannot be read. Alert on
+  `pm2_monitor_last_check_success` for that case.
 
 ## Upgrading from 3.2.0
 
@@ -307,7 +356,8 @@ src/notifier.js    Slack payloads and delivery (or dry-run logging)
 src/history.js     in-memory status history persisted to a JSON file
 src/state.js       alert and incident state persisted across monitor restarts
 src/dashboard.js   self-contained HTML dashboard
-src/server.js      /healthz, /status, /metrics and dashboard endpoints
+src/mutes.js       mute commands and the mute file
+src/server.js      /healthz, /status, /alerts, /metrics and dashboard endpoints
 test/              tests (npm test)
 ```
 
@@ -316,7 +366,7 @@ test/              tests (npm test)
 - Do not commit real Slack webhook URLs. Keep `.env` private; `.env.example` is safe to commit.
 - `RESTART_LOG_LINES` sends lines of your apps' error logs to Slack. Enable it
   only if those logs do not contain secrets or personal data.
-- `status-history.json` and `monitor-state.json` are runtime data and are ignored by Git.
+- `status-history.json`, `monitor-state.json` and `monitor-mutes.json` are runtime data and are ignored by Git.
 - Keep dependencies patched with Dependabot and `npm audit`.
 
 ## License

@@ -1,10 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { AlertTracker } from './alerts.js';
+import { ALL_APPS } from './mutes.js';
 import { formatTime } from './notifier.js';
 
 const MONITOR_KEY = 'monitor::pm2';
 // Slack cuts a section at 3000 characters; the log excerpt must leave room for the message.
 const LOG_EXCERPT_MAX_CHARS = 1500;
+const GROUP_MAX_CHARS = 2500;
 
 /**
  * Creates the monitor. All side effects (PM2 access, notifications, history,
@@ -18,6 +20,7 @@ export function createMonitor({
   history = null,
   heartbeat = null,
   readLog = null, // (file, lines) => Promise<string[]>, see src/logs.js
+  mutes = null, // { load: () => Promise<Map<app, until>> }, see src/mutes.js
   state = null, // { load, save }, see src/state.js. Null skips persistence (one-off runs).
   logger = console,
   now = () => Date.now(),
@@ -39,7 +42,45 @@ export function createMonitor({
   let lastCheckOk = null; // null until the first check of this process has finished
   let stateRestored = false;
 
-  const notify = ({ app, title, message, level }) => notifier.send({ app, title, message, level, now: new Date(now()) });
+  // Whether alerts since the last check reached a channel, and for how many
+  // checks in a row none did. Used to pause the heartbeat.
+  let delivery = { sent: false, failed: false };
+  let undeliveredChecks = 0;
+  let muted = new Map(); // app name or ALL_APPS -> end time
+
+  async function notify({ app, title, message, level }) {
+    const sent = await notifier.send({ app, title, message, level, now: new Date(now()) });
+    delivery[sent ? 'sent' : 'failed'] = true;
+    return sent;
+  }
+
+  function countUndelivered() {
+    undeliveredChecks = delivery.failed && !delivery.sent ? undeliveredChecks + 1 : 0;
+    delivery = { sent: false, failed: false };
+  }
+
+  async function refreshMutes() {
+    if (mutes) muted = await mutes.load();
+  }
+
+  const isMuted = (app) => Math.max(muted.get(app) ?? 0, muted.get(ALL_APPS) ?? 0) > now();
+
+  /**
+   * Sends the alerts collected during one step of a check. A crashed host or
+   * `pm2 restart all` raises the same alert for every app, so more than
+   * `alertGroupThreshold` alerts with one title become one message.
+   */
+  async function sendBatch(batch) {
+    const byTitle = Map.groupBy(batch, (item) => item.alert.title);
+    for (const items of byTitle.values()) {
+      const grouped = config.alertGroupThreshold > 0 && items.length > config.alertGroupThreshold;
+      const groups = grouped ? [items] : items.map((item) => [item]);
+      for (const group of groups) {
+        const sent = await notify(grouped ? groupedAlert(group.map((item) => item.alert)) : group[0].alert);
+        if (sent) for (const item of group) item.onSent();
+      }
+    }
+  }
 
   function limitsFor(name) {
     const override = config.appThresholds.get(name);
@@ -116,16 +157,23 @@ export function createMonitor({
     logger.log(`[Info] Restored monitor state: ${alerts.exportState().length} open alert(s), ${incidents.size} incident(s).`);
   }
 
-  /** Evaluates one alert condition and sends the matching notification. */
-  async function handleCondition(key, isActive, signature, render) {
+  /** Evaluates one alert condition and adds the matching notification to `batch`. */
+  function handleCondition(batch, key, isActive, signature, render) {
     const since = alerts.since(key);
     const action = alerts.evaluate(key, isActive, now(), signature);
     if (!action) return;
 
-    const sent = await notify(render(action, alerts.since(key) ?? since));
-    if (!sent) return;
-    if (action === 'resolve') alerts.markResolved(key);
-    else alerts.markSent(key, now());
+    batch.push({
+      alert: render(action, alerts.since(key) ?? since),
+      onSent: () => (action === 'resolve' ? alerts.markResolved(key) : alerts.markSent(key, now())),
+    });
+  }
+
+  async function handleMonitorCondition(isActive, render) {
+    if (isMuted(ALL_APPS)) return;
+    const batch = [];
+    handleCondition(batch, MONITOR_KEY, isActive, '', render);
+    await sendBatch(batch);
   }
 
   // Cycles in progress, so stop() can let a check finish its sends and history.
@@ -150,6 +198,7 @@ export function createMonitor({
     const startedAt = now();
     try {
       await restoreState();
+      await refreshMutes();
       await notifier.flushPending?.();
       let processes;
       try {
@@ -157,17 +206,18 @@ export function createMonitor({
       } catch (error) {
         logger.error(`[Error] ${error.message}`);
         lastCheckOk = false;
-        await handleCondition(MONITOR_KEY, true, '', (action, since) => ({
+        await handleMonitorCondition(true, (action, since) => ({
           app: 'pm2-monitor',
           title: action === 'repeat' ? 'Monitoring Still Failing' : 'Monitoring Failed',
           message: `Could not read the PM2 process list${action === 'repeat' ? ` (failing for ${formatDuration(now() - since)})` : ''}.\n${error.message}`,
           level: 'danger',
         }));
+        countUndelivered();
         await saveState();
         return { ok: false, error };
       }
 
-      await handleCondition(MONITOR_KEY, false, '', (_action, since) => ({
+      await handleMonitorCondition(false, (_action, since) => ({
         app: 'pm2-monitor',
         title: 'Monitoring Recovered',
         message: `The PM2 process list can be read again after ${formatDuration(now() - since)}.`,
@@ -187,7 +237,13 @@ export function createMonitor({
       lastCheckOk = true;
       // Before the heartbeat, so a crash while pinging still keeps this check.
       await saveState();
-      await heartbeat?.ping();
+      countUndelivered();
+      const pauseAfter = config.heartbeat.pauseAfterFailures;
+      if (heartbeat && pauseAfter > 0 && undeliveredChecks >= pauseAfter) {
+        logger.warn(`[Warn] Alerts reached no channel in ${undeliveredChecks} check(s) in a row. Skipping the heartbeat.`);
+      } else {
+        await heartbeat?.ping();
+      }
       return { ok: true, processes };
     } finally {
       running = false;
@@ -206,6 +262,10 @@ export function createMonitor({
 
       // New instances only set a baseline; a lower count means PM2 was reset.
       if (previous === undefined || proc.restarts <= previous) continue;
+      if (isMuted(proc.name)) {
+        logger.log(`[Restart] '${proc.name}' restarted ${proc.restarts - previous} time(s) while muted.`);
+        continue;
+      }
 
       const entry = restarted.get(proc.name) ?? { count: 0, ids: [], procs: [] };
       entry.count += proc.restarts - previous;
@@ -218,15 +278,18 @@ export function createMonitor({
       if (!live.has(key)) restartBaseline.delete(key);
     }
 
-    for (const [app, restart] of restarted) {
-      const reference = new Map(processes.filter((p) => p.name === app).map((p) => [p.pm_id, p.restarts]));
-      await handleRestart(app, restart, reference, startedAt);
+    const batch = [];
+    for (const [app, restart] of restarted) await handleRestart(batch, app, restart, startedAt);
+    await sendBatch(batch);
+    // Only now: a watch that finished before its alert was sent would drop the incident as unheard.
+    for (const app of restarted.keys()) {
+      startWatch(app, new Map(processes.filter((p) => p.name === app).map((p) => [p.pm_id, p.restarts])));
     }
 
     return new Set(restarted.keys());
   }
 
-  async function handleRestart(app, { count, ids, procs }, reference, detectedAt) {
+  async function handleRestart(batch, app, { count, ids, procs }, detectedAt) {
     const incident = incidents.get(app) ?? newIncident();
     incidents.set(app, incident);
     incident.restarts += count;
@@ -256,13 +319,17 @@ export function createMonitor({
       const message = relapse
         ? `'${app}' restarted again ${formatDuration(incident.relapseAfter)} after it was reported stable: ${count} restart(s) (instance ${ids.join(', ')})${since}.${total}\nFurther restarts are only logged${reminder}, until it stays up for ${formatDuration(config.incidentStableMs)}.`
         : `Detected ${count} restart(s) of '${app}' (instance ${ids.join(', ')})${since}.${total}\nWatching for up to ${watchSeconds()} seconds.`;
-      const sent = await notify({ app, title: 'Process Restart Detected', message: message + await logExcerpt(procs), level: 'warning' });
-      if (sent) {
-        incident.notifiedAt = detectedAt;
-        incident.relapseAfter = null;
-      }
+      batch.push({
+        alert: { app, title: 'Process Restart Detected', message: message + await logExcerpt(procs), level: 'warning' },
+        onSent() {
+          incident.notifiedAt = detectedAt;
+          incident.relapseAfter = null;
+        },
+      });
     }
+  }
 
+  function startWatch(app, reference) {
     if (watches.has(app)) {
       logger.log(`[Restart] A restart watch for '${app}' is already running.`);
       return;
@@ -317,6 +384,7 @@ export function createMonitor({
       logger.log(`[Restart] Check ${attempt}/${maxAttempts} for '${app}': ${describeInstances(instances)}`);
 
       if (allHealthy && newRestarts === 0) {
+        if (await mutedDuringWatch(app)) return;
         if (online(instances).length > 0) {
           await handleRecovered(app, instances);
         } else {
@@ -329,6 +397,7 @@ export function createMonitor({
       if (instances.some((p) => p.status === 'errored')) break;
     }
 
+    if (await mutedDuringWatch(app)) return;
     const details = [];
     if (instances.length === 0) details.push('The app is no longer in the PM2 process list.');
     else details.push(`Current status:\n- ${instances.map((p) => `ID ${p.pm_id}: ${p.status}`).join('\n- ')}`);
@@ -359,6 +428,14 @@ export function createMonitor({
       // "Restart Failed" already said the app left the process list; no "App Removed" follows.
       if (instances.length === 0) knownApps.delete(app);
     }
+  }
+
+  // The incident stays open; the first check after the mute reports how the app is doing.
+  async function mutedDuringWatch(app) {
+    await refreshMutes();
+    if (!isMuted(app)) return false;
+    logger.log(`[Restart] '${app}' was muted during its restart watch. Ending the watch.`);
+    return true;
   }
 
   /**
@@ -424,7 +501,7 @@ export function createMonitor({
   /** Closes incidents whose watch failed but whose app has since become healthy. */
   async function closeRecoveredIncidents(processes, restartedApps) {
     for (const app of [...incidents.keys()]) {
-      if (restartedApps.has(app) || watches.has(app)) continue;
+      if (restartedApps.has(app) || watches.has(app) || isMuted(app)) continue;
       const instances = processes.filter((p) => p.name === app);
       if (!instances.every(isHealthy)) continue;
       // Gone, or only in ignored statuses: nothing is left to recover.
@@ -446,22 +523,26 @@ export function createMonitor({
     const next = new Map(current);
     for (const [app, count] of knownApps) {
       if (current.has(app)) continue;
-      if (watches.has(app)) next.set(app, count);
+      // A muted app is kept as known, so it is reported if it is still gone after the mute.
+      if (watches.has(app) || isMuted(app)) next.set(app, count);
       else removedApps.set(app, count);
     }
     knownApps = next;
     for (const app of current.keys()) removedApps.delete(app);
 
-    for (const [app, count] of [...removedApps]) {
-      const sent = await notify({
+    const batch = [];
+    for (const [app, count] of removedApps) {
+      if (isMuted(app)) continue;
+      const alert = {
         app,
         title: 'App Removed',
         message: `'${app}' (${count} instance(s)) is no longer in the PM2 process list. It was deleted, or PM2 restarted without it (for example \`pm2 kill\` without \`pm2 resurrect\`). Its open alerts are closed.`,
         level: 'warning',
-      });
+      };
       // Kept until delivered, unless the app comes back first.
-      if (sent) removedApps.delete(app);
+      batch.push({ alert, onSent: () => removedApps.delete(app) });
     }
+    await sendBatch(batch);
   }
 
   /** The end of an instance's error log as a code block for an alert; '' when off or unreadable. */
@@ -486,18 +567,20 @@ export function createMonitor({
 
   async function checkInstances(processes) {
     const live = new Set();
+    const batch = [];
 
     for (const proc of processes) {
       const key = instanceKey(proc);
       live.add(key);
-      // Apps under a restart watch are reported by the watch instead.
-      if (watches.has(proc.name)) continue;
+      // Apps under a restart watch are reported by the watch instead. A muted
+      // app keeps its alerts as they are until the mute ends.
+      if (watches.has(proc.name) || isMuted(proc.name)) continue;
 
       const { name, pm_id: id, status, cpu, memory } = proc;
       logger.log(`[Check] ${name}(${id}): ${status}, CPU ${formatUsage(cpu, '%')}, Memory ${formatUsage(memory, 'MB')}`);
 
       const isOnline = status === 'online';
-      await handleCondition(`${key}::status`, !isHealthy(proc), status, (action, since) => {
+      handleCondition(batch, `${key}::status`, !isHealthy(proc), status, (action, since) => {
         if (action === 'resolve' && isOnline) {
           return { app: name, title: 'Process Back Online', message: `Instance \`${id}\` is online again after ${formatDuration(now() - since)}.`, level: 'good' };
         }
@@ -512,16 +595,13 @@ export function createMonitor({
       // consecutive-sample count alone; 0 would look like the process went idle.
       const limits = limitsFor(name);
       if (cpu !== null) {
-        await checkResource(proc, `${key}::cpu`, cpu > limits.cpu, {
-          label: 'CPU', value: `${cpu}%`, threshold: `${limits.cpu}%`,
-        });
+        checkResource(batch, proc, `${key}::cpu`, { label: 'CPU', value: cpu, limit: limits.cpu, unit: '%' });
       }
       if (memory !== null) {
-        await checkResource(proc, `${key}::memory`, memory > limits.memoryMb, {
-          label: 'Memory', value: `${memory}MB`, threshold: `${limits.memoryMb}MB`,
-        });
+        checkResource(batch, proc, `${key}::memory`, { label: 'Memory', value: memory, limit: limits.memoryMb, unit: 'MB' });
       }
     }
+    await sendBatch(batch);
 
     const isLive = (conditionKey) => {
       if (conditionKey === MONITOR_KEY) return true;
@@ -533,18 +613,22 @@ export function createMonitor({
     }
   }
 
-  async function checkResource(proc, key, breaching, { label, value, threshold }) {
-    const count = breaching ? (breaches.get(key) ?? 0) + 1 : 0;
+  function checkResource(batch, proc, key, { label, value, limit, unit }) {
+    const samples = config.resourceAlertSamples;
+    const streak = breaches.get(key) ?? 0;
+    const clearAt = Number((limit * (config.resourceClearPercent / 100)).toFixed(2));
+    const breaching = value > (streak >= samples ? clearAt : limit);
+    const count = breaching ? streak + 1 : 0;
     if (count > 0) breaches.set(key, count);
     else breaches.delete(key);
 
-    const samples = config.resourceAlertSamples;
-    await handleCondition(key, count >= samples, '', (action, since) => (action === 'resolve'
-      ? { app: proc.name, title: `${label} Usage Back to Normal`, message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}\` (threshold ${threshold}).`, level: 'good' }
+    const threshold = `threshold ${limit}${unit}${breaching && value <= limit ? `, clears at ${clearAt}${unit}` : ''}`;
+    handleCondition(batch, key, count >= samples, '', (action, since) => (action === 'resolve'
+      ? { app: proc.name, title: `${label} Usage Back to Normal`, message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold}).`, level: 'good' }
       : {
         app: proc.name,
         title: `High ${label} Usage`,
-        message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}\` (threshold ${threshold})${samples > 1 ? ` for ${samples} consecutive checks` : ''}${ongoing(action, since)}.`,
+        message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold})${samples > 1 ? ` for ${samples} consecutive checks` : ''}${ongoing(action, since)}.`,
         level: 'warning',
       }));
   }
@@ -565,6 +649,20 @@ export function createMonitor({
       running,
       watchingRestarts: [...watches.keys()],
     }),
+    /** Open problems for the status server. App names are included, so it needs authorization. */
+    getAlerts: () => ({
+      alerts: alerts.exportState().map(({ key, since, lastSentAt, signature }) => ({
+        ...parseConditionKey(key),
+        detail: signature,
+        since: new Date(since).toISOString(),
+        delivered: lastSentAt !== null,
+      })),
+      incidents: [...incidents].map(([app, { restarts, stableSince }]) => ({
+        app, restarts, stableSince: stableSince === null ? null : new Date(stableSince).toISOString(),
+      })),
+      muted: [...muted].filter(([, until]) => until > now()).map(([app, until]) => ({ app, until: new Date(until).toISOString() })),
+      channels: notifier.getStats?.() ?? {},
+    }),
     /** Waits for running restart watches to settle; used by tests. */
     idle: () => Promise.allSettled([...watches.values()]),
     /**
@@ -580,6 +678,34 @@ export function createMonitor({
       await Promise.allSettled([...watches.values()]);
       await saveState({ force: true });
     },
+  };
+}
+
+/** "<app>#<pm_id>::<type>" as fields. App names may contain "#" and "::". */
+function parseConditionKey(key) {
+  if (key === MONITOR_KEY) return { app: 'pm2-monitor', pm_id: null, type: 'pm2' };
+  const typeAt = key.lastIndexOf('::');
+  const idAt = key.lastIndexOf('#', typeAt);
+  return { app: key.slice(0, idAt), pm_id: Number(key.slice(idAt + 1, typeAt)), type: key.slice(typeAt + 2) };
+}
+
+/** One message for several alerts with the same title: the first line of each. */
+function groupedAlert(items) {
+  const apps = [...new Set(items.map((alert) => alert.app))];
+  const lines = [];
+  let length = 0;
+  for (const { app, message } of items) {
+    const line = `- ${app}: ${message.split('\n', 1)[0]}`;
+    length += line.length + 1;
+    if (length > GROUP_MAX_CHARS) break;
+    lines.push(line);
+  }
+  const left = items.length - lines.length;
+  return {
+    app: `${apps.length} app(s)`,
+    title: items[0].title,
+    message: `${items.length} alerts in this check:\n${lines.join('\n')}${left > 0 ? `\n… and ${left} more.` : ''}`,
+    level: items[0].level,
   };
 }
 

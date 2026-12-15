@@ -21,6 +21,19 @@ export async function listPm2Processes({ pm2Bin, excludedApps }, { usageReader =
   return processes;
 }
 
+/**
+ * Lets callers that overlap share one run of `fn`. After `pm2 restart all`,
+ * every app has a restart watch polling at the same moment; without this each
+ * of them starts its own PM2 process.
+ */
+export function shareInFlight(fn) {
+  let current = null;
+  return () => {
+    current ??= Promise.resolve().then(fn).finally(() => { current = null; });
+    return current;
+  };
+}
+
 let usageWarned = false;
 
 /**

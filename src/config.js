@@ -164,7 +164,13 @@ export function loadConfig(env = process.env, argv = []) {
     // App name -> { cpu?, memoryMb? }. Absent fields use `thresholds`.
     appThresholds: appThresholds(),
     resourceAlertSamples: number('RESOURCE_ALERT_SAMPLES', 2, { min: 1, integer: true }),
+    // An open CPU/memory alert clears only at or below this share of its threshold,
+    // so usage hovering around the threshold is one alert instead of many.
+    resourceClearPercent: number('RESOURCE_CLEAR_PERCENT', 90, { min: 1, max: 100 }),
     alertRepeatMs: alertRepeatMs(),
+    // More alerts of one kind than this in one check are sent as one message; 0 = never.
+    alertGroupThreshold: number('ALERT_GROUP_THRESHOLD', 5, { min: 0, integer: true }),
+    muteFile: string('MUTE_FILE', './monitor-mutes.json'),
     // How long an app must stay up after a restart before its incident closes.
     // A restart within this period is a relapse of the same incident.
     incidentStableMs: number('INCIDENT_STABLE_MS', 10 * MINUTE_MS, { min: 0 }),
@@ -174,6 +180,8 @@ export function loadConfig(env = process.env, argv = []) {
     heartbeat: {
       url: httpUrl('HEARTBEAT_URL'),
       timeoutMs: number('HEARTBEAT_TIMEOUT_MS', 10 * 1000, { min: 1000 }),
+      // Stop pinging after this many checks in a row whose alerts reached no channel; 0 = off.
+      pauseAfterFailures: number('HEARTBEAT_PAUSE_AFTER_FAILURES', 0, { min: 0, integer: true }),
     },
     recheck: {
       intervalMs: number('RECHECK_INTERVAL_MS', 5 * 1000, { min: 1000 }),

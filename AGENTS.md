@@ -38,6 +38,7 @@ pm2-monitor.js     entry point: loads .env, validates config, wires modules,
                    runs the first check, schedules the rest, handles SIGINT/SIGTERM
 src/config.js      loadConfig(env, argv) -> { config, errors, warnings }; pure, no side effects
 src/pm2.js         listPm2Processes(config, { usageReader }), parseJlist(stdout, excludedApps),
+                   shareInFlight(fn) (watches that poll together share one PM2 run),
                    fillMissingUsage, decodeConsoleOutput (cmd.exe code page)
 src/usage.js       createWindowsUsageReader({ run, now }): CPU/memory via Get-Process
 src/logs.js        readLogTail(file, lines): end of a log file, reads only the last 64 KB
@@ -50,8 +51,11 @@ src/history.js     in-memory history (newest first), atomic JSON file persistenc
                    saved at most every saveIntervalMs (flush({ force }) on shutdown)
 src/state.js       createMonitorState({ file, saveIntervalMs, now }): alert and
                    incident state, same atomic write and retry rules as history
+src/mutes.js       createMuteStore({ file }): load/mute/unmute; runMuteCommand() for the
+                   command line; parseDuration
 src/dashboard.js   renderDashboardHtml({ host, port }): self-contained HTML dashboard
-src/server.js      createStatusServer({...}): /healthz, /status, /metrics, / and /dashboard
+src/server.js      createStatusServer({...}): /healthz, /status, /alerts, /metrics, /
+                   and /dashboard
 test/helpers.js    setup(): monitor with fake PM2 state, clock, sleep and notifier.
                    memoryState() stands in for the state file
 test/entry.test.js starts pm2-monitor.js with a fake PM2 executable
@@ -63,7 +67,7 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
 ## Design rules (keep these when changing code)
 
 1. **Inject side effects.** `createMonitor` receives `listProcesses`, `notifier`,
-   `history`, `heartbeat`, `readLog`, `state`, `now`, `sleep` and `logger`.
+   `history`, `heartbeat`, `readLog`, `state`, `mutes`, `now`, `sleep` and `logger`.
    Never call PM2, Slack, the file system, `Date.now()` or timers directly
    inside `src/monitor.js`; otherwise the tests cannot control them.
 2. **One alert per problem.** Every condition goes through `AlertTracker` with a
@@ -131,8 +135,8 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     origin because heartbeat URLs carry a token. Dry and one-off runs get no
     heartbeat, so a manual check cannot mask a dead scheduled monitor.
 11. **HTTP server**: parse URLs against a fixed base (`http://localhost`), never
-    the `Host` header (a malformed Host used to crash the process). `/status`
-    and `/metrics` need a Bearer token compared with `timingSafeEqual`, or a loopback bind
+    the `Host` header (a malformed Host used to crash the process). `/status`,
+    `/alerts` and `/metrics` need a Bearer token compared with `timingSafeEqual`, or a loopback bind
     address when no token is set. Do not accept tokens in query strings. `/` and
     `/dashboard` serve a self-contained web dashboard.
 12. **Monitor state** (`src/state.js`) is the alert machine, separate from the
@@ -159,6 +163,22 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     `flushPending` at every check and saved as `outbox` in the monitor state.
     If no channel has it, nothing is queued and the monitor retries as in
     rule 2. Never retry through channels that already have the alert.
+15. **Batches.** Each step of a check collects its alerts (`batch.push({ alert,
+    onSent })`) and `sendBatch` sends them, grouping more than
+    `alertGroupThreshold` with one title. Change state only in `onSent`, which
+    runs after delivery. Restart watches start after their batch was sent: a
+    watch that finishes first would drop the incident as unheard.
+16. **Mutes** are read from a file at every check and before a watch reports.
+    A muted app is frozen, not resolved: restart baselines move on, but alerts,
+    incidents and `knownApps` stay, so the first check after the mute reports
+    what is still wrong. An unreadable file mutes nothing.
+17. **Resource hysteresis**: an alert starts above the limit and clears at
+    `resourceClearPercent` of it. Whether one is open is the breach streak
+    (`breaches`), which is saved with the state.
+18. **Stale data**: `lastCheckOk` is false after a failed check and null before
+    the first one. `/metrics` leaves out process values then, and the dashboard
+    says so. Delivery problems show in `getStats()` (per channel) and
+    `undeliveredChecks` (no channel at all), which can pause the heartbeat.
 
 ## Platform gotchas
 

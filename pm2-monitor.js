@@ -1,7 +1,7 @@
 /**
  * PM2 Monitor
  *
- * Watches PM2 processes and sends Slack alerts for restarts, abnormal status
+ * Watches PM2 processes and sends alerts for restarts, abnormal status
  * and high CPU or memory usage, plus a follow-up when each problem clears.
  * It can also serve the recent status history as JSON.
  *
@@ -23,7 +23,7 @@ import { createWindowsUsageReader } from './src/usage.js';
 import { createNotifier, formatTime } from './src/notifier.js';
 import { createHistory } from './src/history.js';
 import { createMonitorState } from './src/state.js';
-import { createMonitor } from './src/monitor.js';
+import { createMonitor, formatDuration } from './src/monitor.js';
 import { createStatusServer } from './src/server.js';
 import { createHeartbeat } from './src/heartbeat.js';
 import { readLogTail } from './src/logs.js';
@@ -74,8 +74,7 @@ async function main() {
     listProcesses: shareInFlight(() => listPm2Processes(config, { usageReader })),
     mutes: muteStore,
     notifier: createNotifier({
-      slack: config.slack,
-      discord: config.discord,
+      channels: config.channels,
       dryRun: config.dryRun,
       timezone: config.timezone,
     }),
@@ -158,10 +157,13 @@ function startServer(config, history, { getState, getAlerts }) {
 function printSummary(config) {
   console.log('Starting PM2 monitor.');
   console.log(`- Schedule: ${config.runOnce ? 'run once' : `${config.schedule} (${config.timezone})`}`);
-  console.log(`- Slack: ${config.slack.webhookUrl ? (config.dryRun ? 'dry run (alerts are only logged)' : 'enabled') : 'off'}`);
-  if (config.discord.webhookUrl) {
-    console.log(`- Discord: ${config.dryRun ? 'dry run (alerts are only logged)' : 'enabled'}`);
-  }
+  const channels = config.channels.map(({ name, route }) => {
+    const filters = [route?.apps && `apps ${route.apps.join(', ')}`, route?.levels && `levels ${route.levels.join(', ')}`].filter(Boolean);
+    return filters.length > 0 ? `${name} (${filters.join('; ')})` : name;
+  });
+  console.log(`- Channels: ${channels.join(', ') || 'none'}${config.dryRun ? ' (dry run, alerts are only logged)' : ''}`);
+  if (config.businessHours) console.log(`- Business hours: ${process.env.BUSINESS_HOURS.trim()} (warnings outside them are sent as a summary)`);
+  if (config.memoryGrowth.percent > 0) console.log(`- Memory growth: alert at +${config.memoryGrowth.percent}% over ${formatDuration(config.memoryGrowth.windowMs)}`);
   const overrides = [...config.appThresholds.keys()];
   console.log(`- Thresholds: CPU > ${config.thresholds.cpu}%, Memory > ${config.thresholds.memoryMb}MB for ${config.resourceAlertSamples} check(s)${overrides.length > 0 ? `; per app: ${overrides.join(', ')}` : ''}`);
   console.log(`- Monitor state: ${config.runOnce || config.dryRun ? 'not saved (dry or one-off run)' : config.state.file}`);

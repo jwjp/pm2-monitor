@@ -1,9 +1,17 @@
 import cron from 'node-cron';
+import { parseBusinessHours } from './hours.js';
 
 const TRUE_VALUES = ['1', 'true', 'yes', 'on'];
 const FALSE_VALUES = ['0', 'false', 'no', 'off'];
 const MINUTE_MS = 60 * 1000;
 const LEGACY_MIN_REPEAT_MS = 5 * MINUTE_MS;
+
+const SEVERITIES = ['danger', 'warning'];
+const CHANNEL_TYPES = {
+  slack: { label: 'Slack', valid: isValidSlackWebhookUrl, expected: 'a Slack Incoming Webhook URL (https://hooks.slack.com/services/...). Use --dry-run to test without Slack.' },
+  discord: { label: 'Discord', valid: isValidDiscordWebhookUrl, expected: 'a Discord Webhook URL (https://discord.com/api/webhooks/...).' },
+  webhook: { label: 'Webhook', valid: isHttpUrl, expected: 'an http:// or https:// URL.' },
+};
 
 export const LOOPBACK_HOSTS = ['127.0.0.1', '::1', 'localhost'];
 // PM2 statuses other than `online` that IGNORE_STATUSES may name.
@@ -136,6 +144,66 @@ export function loadConfig(env = process.env, argv = []) {
     return map;
   };
 
+  const timeouts = {
+    slack: number('SLACK_TIMEOUT_MS', 10 * 1000, { min: 1000 }),
+    discord: number('DISCORD_TIMEOUT_MS', 10 * 1000, { min: 1000 }),
+    webhook: number('WEBHOOK_TIMEOUT_MS', 10 * 1000, { min: 1000 }),
+  };
+
+  // SLACK_WEBHOOK_URL is the channel "Slack", SLACK_WEBHOOK_URL_OPS is "Slack.ops".
+  const channels = () => Object.keys(env).sort().flatMap((variable) => {
+    const match = /^(?:(SLACK|DISCORD)_)?WEBHOOK_URL(?:_([A-Z0-9_]+))?$/.exec(variable);
+    const url = match && read(variable);
+    if (!url) return [];
+    const type = (match[1] ?? 'WEBHOOK').toLowerCase();
+    const name = `${CHANNEL_TYPES[type].label}${match[2] ? `.${match[2].toLowerCase()}` : ''}`;
+    return [{ name, type, variable, url, timeoutMs: timeouts[type], route: null }];
+  });
+
+  // "slack.ops:apps=api|worker:levels=danger". A channel without a route gets every alert.
+  const applyRoutes = (targets) => {
+    const raw = read('ALERT_ROUTES');
+    if (raw === undefined) return;
+    for (const entry of raw.split(',').map((item) => item.trim()).filter(Boolean)) {
+      const [name, ...parts] = entry.split(':').map((part) => part.trim());
+      const target = targets.find((channel) => channel.name.toLowerCase() === name.toLowerCase());
+      if (!target) {
+        errors.push(`ALERT_ROUTES names the channel "${name}", but no webhook is set for it (configured: ${targets.map((channel) => channel.name.toLowerCase()).join(', ') || 'none'}).`);
+        continue;
+      }
+      if (target.route) {
+        errors.push(`ALERT_ROUTES lists "${name}" more than once.`);
+        continue;
+      }
+      const route = {};
+      if (parts.length === 0) errors.push(`ALERT_ROUTES entry "${entry}" must look like "slack.ops:apps=api|worker:levels=danger".`);
+      for (const part of parts) {
+        const [, field, list] = /^(apps|levels)=(.+)$/.exec(part) ?? [];
+        const values = (list ?? '').split('|').map((value) => value.trim()).filter(Boolean);
+        const valid = values.length > 0 && !route[field] && (field === 'apps' || values.every((value) => SEVERITIES.includes(value)));
+        if (valid) route[field] = values;
+        else errors.push(`ALERT_ROUTES entry "${entry}" has invalid part "${part}". Use apps=<name>|<name> or levels=danger|warning, each once.`);
+      }
+      target.route = route;
+    }
+    if (targets.length > 0 && targets.every((channel) => channel.route)) {
+      warnings.push('Every channel has an ALERT_ROUTES entry. Alerts that match none of them are only logged.');
+    }
+  };
+
+  const businessHours = () => {
+    const raw = read('BUSINESS_HOURS');
+    if (raw === undefined) return null;
+    const hours = parseBusinessHours(raw);
+    if (!hours) {
+      errors.push(`BUSINESS_HOURS must look like "1-5 08:00-20:00" (weekdays, start, end) (got "${raw}").`);
+    } else if (read('CRON_SCHEDULE') === undefined) {
+      warnings.push('BUSINESS_HOURS is set, but the default CRON_SCHEDULE only checks on weekdays from 8 to 19. Set CRON_SCHEDULE=* * * * * to check around the clock.');
+    }
+    return hours;
+  };
+
+  const runOnce = flags.has('--once') || boolean('RUN_ONCE', false);
   const dryRun = flags.has('--dry-run') || boolean('DRY_RUN', false);
 
   const config = {
@@ -147,16 +215,12 @@ export function loadConfig(env = process.env, argv = []) {
     ignoreStatuses: ignoreStatuses(),
     // Only used on Windows: read CPU/memory from the OS when PM2 reports 0.
     windowsUsageFallback: boolean('WINDOWS_USAGE_FALLBACK', true),
-    runOnce: flags.has('--once') || boolean('RUN_ONCE', false),
+    runOnce,
     dryRun,
-    slack: {
-      webhookUrl: read('SLACK_WEBHOOK_URL'),
-      timeoutMs: number('SLACK_TIMEOUT_MS', 10 * 1000, { min: 1000 }),
-    },
-    discord: {
-      webhookUrl: read('DISCORD_WEBHOOK_URL'),
-      timeoutMs: number('DISCORD_TIMEOUT_MS', 10 * 1000, { min: 1000 }),
-    },
+    channels: channels(),
+    // Outside these hours only `danger` alerts are sent; the rest wait for a
+    // summary. A one-off run could not send that summary, so it ignores them.
+    businessHours: runOnce ? null : businessHours(),
     thresholds: {
       cpu: number('CPU_THRESHOLD', 80, { min: 0 }),
       memoryMb: number('MEMORY_THRESHOLD_MB', 450, { min: 0 }),
@@ -167,6 +231,11 @@ export function loadConfig(env = process.env, argv = []) {
     // An open CPU/memory alert clears only at or below this share of its threshold,
     // so usage hovering around the threshold is one alert instead of many.
     resourceClearPercent: number('RESOURCE_CLEAR_PERCENT', 90, { min: 1, max: 100 }),
+    // Alert when memory keeps rising by this much over the window; 0 = off.
+    memoryGrowth: {
+      percent: number('MEMORY_GROWTH_PERCENT', 0, { min: 0 }),
+      windowMs: number('MEMORY_GROWTH_WINDOW_MS', 6 * 60 * MINUTE_MS, { min: 30 * MINUTE_MS }),
+    },
     alertRepeatMs: alertRepeatMs(),
     // More alerts of one kind than this in one check are sent as one message; 0 = never.
     alertGroupThreshold: number('ALERT_GROUP_THRESHOLD', 5, { min: 0, integer: true }),
@@ -204,19 +273,16 @@ export function loadConfig(env = process.env, argv = []) {
     },
   };
 
+  applyRoutes(config.channels);
+  if (config.memoryGrowth.percent > 0 && !config.web.enabled) {
+    errors.push('MEMORY_GROWTH_PERCENT needs the status history. Set WEB_ENABLED=true.');
+  }
   if (!dryRun) {
-    const hasSlack = Boolean(config.slack.webhookUrl);
-    const hasDiscord = Boolean(config.discord.webhookUrl);
-
-    if (!hasSlack && !hasDiscord) {
-      errors.push('SLACK_WEBHOOK_URL must be a Slack Incoming Webhook URL (https://hooks.slack.com/services/...). Use --dry-run to test without Slack.');
-    } else {
-      if (hasSlack && !isValidSlackWebhookUrl(config.slack.webhookUrl)) {
-        errors.push('SLACK_WEBHOOK_URL must be a Slack Incoming Webhook URL (https://hooks.slack.com/services/...). Use --dry-run to test without Slack.');
-      }
-      if (hasDiscord && !isValidDiscordWebhookUrl(config.discord.webhookUrl)) {
-        errors.push('DISCORD_WEBHOOK_URL must be a Discord Webhook URL (https://discord.com/api/webhooks/...).');
-      }
+    if (config.channels.length === 0) {
+      errors.push(`SLACK_WEBHOOK_URL must be ${CHANNEL_TYPES.slack.expected} DISCORD_WEBHOOK_URL or WEBHOOK_URL can be used instead.`);
+    }
+    for (const { type, variable, url } of config.channels) {
+      if (!CHANNEL_TYPES[type].valid(url)) errors.push(`${variable} must be ${CHANNEL_TYPES[type].expected}`);
     }
   }
   if (!cron.validate(config.schedule)) {

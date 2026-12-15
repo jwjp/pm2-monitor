@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.js';
 import { decodeConsoleOutput, parseJlist } from '../src/pm2.js';
 import { AlertTracker } from '../src/alerts.js';
-import { buildSlackPayload, buildDiscordPayload, createNotifier } from '../src/notifier.js';
+import { buildSlackPayload, buildDiscordPayload, buildWebhookPayload, createNotifier } from '../src/notifier.js';
 import { silentLogger } from './helpers.js';
 
 const WEBHOOK = 'https://hooks.slack.com/services/T000/B000/XXXX';
 const DISCORD_WEBHOOK = 'https://discord.com/api/webhooks/123456/abcdef';
+const SLACK = { name: 'Slack', type: 'slack', url: WEBHOOK };
+const DISCORD = { name: 'Discord', type: 'discord', url: DISCORD_WEBHOOK };
 
 test('config: defaults load with a valid webhook', () => {
   const { config, errors } = loadConfig({ SLACK_WEBHOOK_URL: WEBHOOK });
@@ -174,7 +176,7 @@ test('notifier: payload has fallback text and escapes Slack control characters',
 
 test('notifier: delivery failures return false instead of throwing', async () => {
   const notifier = createNotifier({
-    webhookUrl: WEBHOOK, timeoutMs: 1000, timezone: 'UTC', logger: silentLogger,
+    channels: [SLACK], timezone: 'UTC', logger: silentLogger,
     post: async () => { throw new Error('boom'); },
   });
   assert.equal(await notifier.send({ app: 'a', title: 't', message: 'm' }), false);
@@ -183,12 +185,11 @@ test('notifier: delivery failures return false instead of throwing', async () =>
 test('config: Discord webhook is supported as an alternative or complement to Slack', () => {
   const discordOnly = loadConfig({ DISCORD_WEBHOOK_URL: DISCORD_WEBHOOK });
   assert.deepEqual(discordOnly.errors, []);
-  assert.equal(discordOnly.config.discord.webhookUrl, DISCORD_WEBHOOK);
+  assert.deepEqual(discordOnly.config.channels.map((c) => [c.name, c.url]), [['Discord', DISCORD_WEBHOOK]]);
 
   const both = loadConfig({ SLACK_WEBHOOK_URL: WEBHOOK, DISCORD_WEBHOOK_URL: DISCORD_WEBHOOK });
   assert.deepEqual(both.errors, []);
-  assert.equal(both.config.slack.webhookUrl, WEBHOOK);
-  assert.equal(both.config.discord.webhookUrl, DISCORD_WEBHOOK);
+  assert.deepEqual(both.config.channels.map((c) => c.url), [DISCORD_WEBHOOK, WEBHOOK]);
 
   const invalid = loadConfig({ DISCORD_WEBHOOK_URL: 'https://example.com/not-discord' });
   assert.match(invalid.errors.join('\n'), /DISCORD_WEBHOOK_URL must be a Discord Webhook URL/);
@@ -214,8 +215,7 @@ test('notifier: buildDiscordPayload format and color mapping', () => {
 test('notifier: sends to both Slack and Discord when configured', async () => {
   const sentUrls = [];
   const notifier = createNotifier({
-    slack: { webhookUrl: WEBHOOK },
-    discord: { webhookUrl: DISCORD_WEBHOOK },
+    channels: [SLACK, DISCORD],
     timezone: 'UTC',
     logger: silentLogger,
     post: async (url) => {
@@ -234,8 +234,7 @@ function twoChannels() {
   const down = new Map();
   const posts = { [WEBHOOK]: [], [DISCORD_WEBHOOK]: [] };
   const create = () => createNotifier({
-    slack: { webhookUrl: WEBHOOK },
-    discord: { webhookUrl: DISCORD_WEBHOOK },
+    channels: [SLACK, DISCORD],
     timezone: 'UTC',
     logger: silentLogger,
     post: async (url, payload) => {
@@ -292,4 +291,59 @@ test('alerts: the end is reported when only an earlier signature was delivered',
   assert.equal(copy.evaluate('k', false, 3), 'resolve');
   // Back before the resolve got through: `errored` is still news.
   assert.equal(copy.evaluate('k', true, 4, 'errored'), 'fire');
+});
+
+test('config: named channels and routes', () => {
+  const { config, errors, warnings } = loadConfig({
+    SLACK_WEBHOOK_URL: WEBHOOK,
+    SLACK_WEBHOOK_URL_OPS: WEBHOOK,
+    WEBHOOK_URL: 'http://localhost:9000/hook',
+    ALERT_ROUTES: 'slack.ops:apps=api|worker:levels=danger, webhook:levels=danger|warning',
+  });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(Object.fromEntries(config.channels.map((c) => [c.name, c.route])), {
+    Slack: null,
+    'Slack.ops': { apps: ['api', 'worker'], levels: ['danger'] },
+    Webhook: { levels: ['danger', 'warning'] },
+  });
+
+  const bad = loadConfig({
+    SLACK_WEBHOOK_URL: WEBHOOK,
+    DISCORD_WEBHOOK_URL_X: 'https://example.com',
+    ALERT_ROUTES: 'teams:levels=danger, slack:levels=good, slack:apps=a, discord.x',
+  });
+  assert.equal(bad.errors.length, 5, bad.errors.join('\n'));
+  assert.match(bad.errors.join('\n'), /DISCORD_WEBHOOK_URL_X must be a Discord/);
+  assert.match(bad.errors.join('\n'), /channel "teams"/);
+
+  const filtered = loadConfig({ SLACK_WEBHOOK_URL: WEBHOOK, ALERT_ROUTES: 'slack:levels=danger' });
+  assert.match(filtered.warnings.join(' '), /only logged/);
+});
+
+test('notifier: routes filter by app and severity, and a recovery follows its problem', async () => {
+  const posts = [];
+  const notifier = createNotifier({
+    channels: [
+      { name: 'Webhook.api', type: 'webhook', url: 'api', route: { apps: ['api'] } },
+      { name: 'Webhook.ops', type: 'webhook', url: 'ops', route: { levels: ['danger'] } },
+    ],
+    logger: silentLogger,
+    post: async (url, payload) => { posts.push(`${url}: ${payload.title}`); },
+  });
+  const send = (title, alert) => notifier.send({ message: 'm', title, ...alert });
+  await send('Down', { app: 'web', level: 'danger' });
+  await send('Up', { app: 'web', level: 'good', severity: 'danger' });
+  await send('CPU ok', { app: 'api', level: 'good', severity: 'warning' });
+  await send('Group', { app: '6 app(s)', apps: ['web', 'api'], level: 'warning' });
+  await send('PM2', { app: 'pm2-monitor', apps: null, level: 'danger' });
+  assert.equal(await send('Nobody', { app: 'web', level: 'warning' }), true);
+  assert.deepEqual(posts, ['ops: Down', 'ops: Up', 'api: CPU ok', 'api: Group', 'api: PM2', 'ops: PM2']);
+});
+
+test('notifier: the generic webhook payload is plain JSON', () => {
+  assert.deepEqual(
+    buildWebhookPayload({ app: 'api', title: 'T', message: 'm', level: 'good', severity: 'danger', now: new Date(0), timezone: 'UTC' }),
+    { source: 'pm2-monitor', app: 'api', apps: ['api'], title: 'T', message: 'm', level: 'good', severity: 'danger', timestamp: '1970-01-01T00:00:00.000Z' },
+  );
 });

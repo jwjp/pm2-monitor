@@ -46,7 +46,10 @@ src/heartbeat.js   createHeartbeat({ url, timeoutMs }).ping() -> Promise<boolean
 src/monitor.js     createMonitor({...}): restart detection, restart watches,
                    status/resource conditions, incidents; the core logic
 src/alerts.js      AlertTracker: per-condition state (fire / repeat / resolve)
-src/notifier.js    createNotifier({...}).send(alert) -> Promise<boolean>; Slack and Discord payloads
+src/notifier.js    createNotifier({ channels }).send(alert) -> Promise<boolean>; routing,
+                   per-channel retry queue, Slack, Discord and generic payloads
+src/hours.js       parseBusinessHours, isWithinHours; pure
+src/trends.js      buildTrends (series for the dashboard), detectMemoryGrowth; pure
 src/history.js     in-memory history (newest first), atomic JSON file persistence,
                    saved at most every saveIntervalMs (flush({ force }) on shutdown)
 src/state.js       createMonitorState({ file, saveIntervalMs, now }): alert and
@@ -71,7 +74,7 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
    Never call PM2, Slack, the file system, `Date.now()` or timers directly
    inside `src/monitor.js`; otherwise the tests cannot control them.
 2. **One alert per problem.** Every condition goes through `AlertTracker` with a
-   stable key: `"<app>#<pm_id>::status|cpu|memory"` or `"monitor::pm2"`.
+   stable key: `"<app>#<pm_id>::status|cpu|memory|growth"` or `"monitor::pm2"`.
    - `fire` when a condition starts or its signature changes (e.g. status
      `stopping` -> `errored`),
    - `repeat` after `alertRepeatMs` while it lasts (0 disables reminders),
@@ -157,12 +160,14 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
 13. **Per-app thresholds** (`config.appThresholds`, from `APP_THRESHOLDS`)
     override cpu, memoryMb, or both for one app name. An omitted field keeps
     the global threshold. The alert text shows the threshold that was used.
-14. **Multi-channel alerts**: `SLACK_WEBHOOK_URL` and `DISCORD_WEBHOOK_URL` can
-    be used individually or together. `send` returns true once one channel has
+14. **Multi-channel alerts**: `SLACK_`, `DISCORD_` and plain `WEBHOOK_URL`, each
+    with optional `_<NAME>` variants, become `config.channels`. A channel's name
+    (`Slack.ops`) keys its saved queue and its metrics, so do not rename it. `send` returns true once one channel has
     the alert; a channel that missed it gets it from its own queue, retried by
     `flushPending` at every check and saved as `outbox` in the monitor state.
     If no channel has it, nothing is queued and the monitor retries as in
     rule 2. Never retry through channels that already have the alert.
+    An alert that matches no route counts as sent, or it would be retried forever.
 15. **Batches.** Each step of a check collects its alerts (`batch.push({ alert,
     onSent })`) and `sendBatch` sends them, grouping more than
     `alertGroupThreshold` with one title. Change state only in `onSent`, which
@@ -179,6 +184,16 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     the first one. `/metrics` leaves out process values then, and the dashboard
     says so. Delivery problems show in `getStats()` (per channel) and
     `undeliveredChecks` (no channel at all), which can pause the heartbeat.
+19. **Severity** is that of the problem (`danger` or `warning`), while `level` is
+    the color of the message. Every `level: 'good'` alert must set the
+    `severity` of the problem it ends, unless that is `danger` (the default):
+    routes and business hours use it, so whoever heard of a problem also hears
+    that it is over. `apps` lists the apps of a combined alert; `null` marks one
+    about the monitor itself.
+20. **Business hours**: `notify` holds `warning` alerts outside them and returns
+    true, so the condition counts as reported. They are saved as `held` until
+    the summary was delivered. One-off runs ignore business hours, because no
+    later check could send the summary.
 
 ## Platform gotchas
 

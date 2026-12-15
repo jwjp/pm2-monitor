@@ -828,3 +828,52 @@ test('open alerts are listed with their app, even with separators in the name', 
   const [alert] = t.monitor.getAlerts().alerts;
   assert.deepEqual([alert.app, alert.pm_id, alert.type, alert.detail, alert.delivered], ['a#1::b', 7, 'status', 'errored', true]);
 });
+
+test('outside business hours only danger is sent, and the rest follows as a summary', async () => {
+  const env = { BUSINESS_HOURS: '1-5 08:00-20:00', CRON_SCHEDULE: '* * * * *', CRON_TIMEZONE: 'UTC', RESOURCE_ALERT_SAMPLES: '1' };
+  const saved = memoryState();
+  const night = setup({ env, monitorState: saved, processes: [proc('api', 0), proc('web', 1, { cpu: 95 })] });
+  night.state.clock = Date.UTC(2026, 0, 5, 22, 0, 0); // Monday
+  await night.monitor.runCycle();
+  night.state.processes = [proc('api', 0, { status: 'errored' }), proc('web', 1, { cpu: 1 })];
+  await night.monitor.runCycle();
+  night.state.processes = [proc('api', 0), proc('web', 1, { cpu: 95 })];
+  await night.monitor.runCycle();
+  // The recovery of a danger alert is sent too: someone may be up because of it.
+  assert.deepEqual(night.titles(), ['Process Status Alert', 'Process Back Online']);
+
+  // The held alerts survive a restart of the monitor and a failed delivery.
+  const day = setup({ env, monitorState: saved, deliver: false, processes: [proc('api', 0), proc('web', 1, { cpu: 95 })] });
+  day.state.clock = Date.UTC(2026, 0, 6, 7, 59, 0);
+  await day.monitor.runCycle();
+  assert.deepEqual(day.titles(), []);
+  day.advance(60 * 1000);
+  await day.monitor.runCycle();
+  day.state.deliver = true;
+  await day.monitor.runCycle();
+  await day.monitor.runCycle();
+  const summaries = day.sent.filter((alert) => alert.title === 'Off-Hours Summary');
+  assert.equal(summaries.length, 2);
+  assert.deepEqual(summaries[1].apps, ['web']);
+  assert.match(summaries[1].message, /web: High CPU Usage \(\d+ times\)/);
+  assert.match(summaries[1].message, /web: CPU Usage Back to Normal/);
+});
+
+test('steady memory growth is reported once and closed when the process restarts', async () => {
+  const entries = [];
+  const history = { add: (entry) => entries.unshift(entry), list: () => entries, flush: async () => {} };
+  const t = setup({ history, env: { MEMORY_GROWTH_PERCENT: '20', MEMORY_GROWTH_WINDOW_MS: '3600000' } });
+  for (let minute = 0; minute <= 70; minute += 1) {
+    t.state.processes = [
+      proc('leak', 0, { memory: 100 + minute + (minute % 3) * 20 }),
+      proc('fine', 1, { memory: 100 + (minute % 10) * 10 }),
+    ];
+    await t.monitor.runCycle();
+    t.advance(60 * 1000);
+  }
+  assert.deepEqual(t.sent.map((alert) => `${alert.app}: ${alert.title}`), ['leak: Memory Keeps Growing']);
+
+  t.state.processes = [proc('leak', 0, { memory: 100, pid: 5 }), proc('fine', 1)];
+  await t.monitor.runCycle();
+  assert.equal(t.titles().at(-1), 'Memory Growth Stopped');
+});

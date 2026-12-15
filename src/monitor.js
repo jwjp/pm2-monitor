@@ -1,7 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { AlertTracker } from './alerts.js';
+import { isWithinHours } from './hours.js';
 import { ALL_APPS } from './mutes.js';
 import { formatTime } from './notifier.js';
+import { detectMemoryGrowth } from './trends.js';
 
 const MONITOR_KEY = 'monitor::pm2';
 // Slack cuts a section at 3000 characters; the log excerpt must leave room for the message.
@@ -48,8 +50,24 @@ export function createMonitor({
   let undeliveredChecks = 0;
   let muted = new Map(); // app name or ALL_APPS -> end time
 
-  async function notify({ app, title, message, level }) {
-    const sent = await notifier.send({ app, title, message, level, now: new Date(now()) });
+  // Alerts of severity `warning` raised outside business hours, by app and title.
+  const held = new Map(); // -> { app, apps, title, message, count, firstAt }
+
+  const isOffHours = () => config.businessHours !== null && !isWithinHours(config.businessHours, new Date(now()), config.timezone);
+
+  /**
+   * `severity` is that of the problem, also for the message that it is over
+   * (`level` good). It decides about routes and off-hours delivery.
+   */
+  async function notify({ app, title, message, level, severity = level === 'warning' ? 'warning' : 'danger', apps = [app] }) {
+    if (severity === 'warning' && isOffHours()) {
+      const key = `${app}::${title}`;
+      const entry = held.get(key) ?? { app, apps, title, count: 0, firstAt: now() };
+      held.set(key, { ...entry, message: firstLine(message), count: entry.count + 1 });
+      logger.log(`[Notify] Held until business hours: [${app}] ${title}`);
+      return true; // It is in the summary, so it must not be raised again.
+    }
+    const sent = await notifier.send({ app, title, message, level, severity, apps, now: new Date(now()) });
     delivery[sent ? 'sent' : 'failed'] = true;
     return sent;
   }
@@ -57,6 +75,23 @@ export function createMonitor({
   function countUndelivered() {
     undeliveredChecks = delivery.failed && !delivery.sent ? undeliveredChecks + 1 : 0;
     delivery = { sent: false, failed: false };
+  }
+
+  async function sendOffHoursSummary() {
+    if (held.size === 0 || isOffHours()) return;
+    const entries = [...held.values()];
+    const lines = entries.map(({ app, title, message, count, firstAt }) => {
+      const times = count > 1 ? ` (${count} times)` : '';
+      return `${formatTime(new Date(firstAt), config.timezone)} ${app}: ${title}${times}. ${message}`;
+    });
+    const sent = await notify({
+      app: 'pm2-monitor',
+      apps: [...new Set(entries.flatMap((entry) => entry.apps))],
+      title: 'Off-Hours Summary',
+      message: `Outside business hours:\n${bulletList(lines)}`,
+      level: 'warning',
+    });
+    if (sent) held.clear();
   }
 
   async function refreshMutes() {
@@ -103,6 +138,7 @@ export function createMonitor({
       removedApps: Object.fromEntries(removedApps),
       // Alerts that reached one channel but not another, see src/notifier.js.
       outbox: notifier.exportPending?.() ?? {},
+      held: [...held.values()],
     };
   }
 
@@ -152,6 +188,11 @@ export function createMonitor({
       if (count > 0 && !excluded.has(app)) removedApps.set(app, count);
     }
     notifier.importPending?.(saved.outbox);
+    for (const entry of Array.isArray(saved.held) ? saved.held : []) {
+      const valid = entry && ['app', 'title', 'message'].every((field) => typeof entry[field] === 'string')
+        && Array.isArray(entry.apps) && finiteNumber(entry.count) !== null && finiteNumber(entry.firstAt) !== null;
+      if (valid) held.set(`${entry.app}::${entry.title}`, entry);
+    }
     const cycleAt = finiteNumber(saved.lastCycleAt);
     if (cycleAt !== null) lastCycleAt = cycleAt;
     logger.log(`[Info] Restored monitor state: ${alerts.exportState().length} open alert(s), ${incidents.size} incident(s).`);
@@ -200,6 +241,7 @@ export function createMonitor({
       await restoreState();
       await refreshMutes();
       await notifier.flushPending?.();
+      await sendOffHoursSummary();
       let processes;
       try {
         processes = await listProcesses();
@@ -208,6 +250,7 @@ export function createMonitor({
         lastCheckOk = false;
         await handleMonitorCondition(true, (action, since) => ({
           app: 'pm2-monitor',
+          apps: null,
           title: action === 'repeat' ? 'Monitoring Still Failing' : 'Monitoring Failed',
           message: `Could not read the PM2 process list${action === 'repeat' ? ` (failing for ${formatDuration(now() - since)})` : ''}.\n${error.message}`,
           level: 'danger',
@@ -219,6 +262,7 @@ export function createMonitor({
 
       await handleMonitorCondition(false, (_action, since) => ({
         app: 'pm2-monitor',
+        apps: null,
         title: 'Monitoring Recovered',
         message: `The PM2 process list can be read again after ${formatDuration(now() - since)}.`,
         level: 'good',
@@ -458,12 +502,15 @@ export function createMonitor({
       return;
     }
 
+    // Whoever only takes `danger` alerts heard of this incident only if the restart failed.
+    const severity = incident.failureSent ? 'danger' : 'warning';
     const stableFor = now() - incident.stableSince;
     const settled = stableFor >= config.incidentStableMs;
     if (incident.flapping) {
       if (!settled) return;
       const sent = await notify({
         app,
+        severity,
         title: 'App Recovered',
         message: `'${app}' has stayed up for ${formatDuration(stableFor)} after ${incident.restarts} restart(s): ${describeOnline(instances)}.\n(${usageSummary(online(instances))})`,
         level: 'good',
@@ -475,6 +522,7 @@ export function createMonitor({
     if (!incident.recoveryAnnounced) {
       const sent = await notify({
         app,
+        severity,
         title,
         message: `'${app}' is stable: ${describeOnline(instances)}.\n(${usageSummary(online(instances))})`,
         level: 'good',
@@ -600,6 +648,7 @@ export function createMonitor({
       if (memory !== null) {
         checkResource(batch, proc, `${key}::memory`, { label: 'Memory', value: memory, limit: limits.memoryMb, unit: 'MB' });
       }
+      if (history && config.memoryGrowth.percent > 0) checkMemoryGrowth(batch, proc, `${key}::growth`);
     }
     await sendBatch(batch);
 
@@ -624,11 +673,31 @@ export function createMonitor({
 
     const threshold = `threshold ${limit}${unit}${breaching && value <= limit ? `, clears at ${clearAt}${unit}` : ''}`;
     handleCondition(batch, key, count >= samples, '', (action, since) => (action === 'resolve'
-      ? { app: proc.name, title: `${label} Usage Back to Normal`, message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold}).`, level: 'good' }
+      ? { app: proc.name, title: `${label} Usage Back to Normal`, message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold}).`, level: 'good', severity: 'warning' }
       : {
         app: proc.name,
         title: `High ${label} Usage`,
         message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold})${samples > 1 ? ` for ${samples} consecutive checks` : ''}${ongoing(action, since)}.`,
+        level: 'warning',
+      }));
+  }
+
+  function checkMemoryGrowth(batch, proc, key) {
+    const { percent, windowMs } = config.memoryGrowth;
+    const { trend, from, to } = detectMemoryGrowth(proc, history.list(), { percent, windowMs, now: now() });
+    if (trend === null) return; // Not enough readings, or unclear: leave the alert as it is.
+    handleCondition(batch, key, trend === 'growing', '', (action, since) => (action === 'resolve'
+      ? {
+        app: proc.name,
+        title: 'Memory Growth Stopped',
+        message: `Instance \`${proc.pm_id}\` memory is no longer rising (now \`${formatUsage(proc.memory, 'MB')}\`).`,
+        level: 'good',
+        severity: 'warning',
+      }
+      : {
+        app: proc.name,
+        title: 'Memory Keeps Growing',
+        message: `Instance \`${proc.pm_id}\` memory rose steadily from \`${from}MB\` to \`${to}MB\` (+${Math.round(((to - from) / from) * 100)}%) in the last ${formatDuration(windowMs)}${ongoing(action, since)}. This can be a memory leak.`,
         level: 'warning',
       }));
   }
@@ -692,21 +761,32 @@ function parseConditionKey(key) {
 /** One message for several alerts with the same title: the first line of each. */
 function groupedAlert(items) {
   const apps = [...new Set(items.map((alert) => alert.app))];
-  const lines = [];
-  let length = 0;
-  for (const { app, message } of items) {
-    const line = `- ${app}: ${message.split('\n', 1)[0]}`;
-    length += line.length + 1;
-    if (length > GROUP_MAX_CHARS) break;
-    lines.push(line);
-  }
-  const left = items.length - lines.length;
+  const { title, level, severity } = items[0];
   return {
     app: `${apps.length} app(s)`,
-    title: items[0].title,
-    message: `${items.length} alerts in this check:\n${lines.join('\n')}${left > 0 ? `\n… and ${left} more.` : ''}`,
-    level: items[0].level,
+    apps,
+    title,
+    message: `${items.length} alerts in this check:\n${bulletList(items.map(({ app, message }) => `${app}: ${firstLine(message)}`))}`,
+    level,
+    severity,
   };
+}
+
+function firstLine(text) {
+  return text.split('\n', 1)[0];
+}
+
+/** As many items as fit into one message, and how many were left out. */
+function bulletList(items) {
+  const lines = [];
+  let length = 0;
+  for (const item of items) {
+    length += item.length + 3;
+    if (length > GROUP_MAX_CHARS) break;
+    lines.push(`- ${item}`);
+  }
+  const left = items.length - lines.length;
+  return `${lines.join('\n')}${left > 0 ? `\n… and ${left} more.` : ''}`;
 }
 
 function newIncident() {

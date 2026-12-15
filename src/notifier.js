@@ -12,7 +12,10 @@ const MAX_PENDING = 100;
 const REJECTED_STATUSES = [400, 413, 422];
 
 /**
- * Sends alerts to Slack and/or Discord. In dry-run mode alerts are only logged,
+ * Sends alerts to the configured channels ({ name, type, url, timeoutMs, route }).
+ * A channel with a `route` only gets alerts that match its `apps` and `levels`;
+ * levels are compared with the `severity` of the problem, so a channel that was
+ * told about a problem also hears that it is over. In dry-run mode alerts are only logged,
  * which makes it easy to try the monitor without a webhook. `send` never throws.
  * It resolves to true when at least one channel has the alert (or it was logged
  * in dry-run mode). A channel that missed it gets it later from its own queue
@@ -20,28 +23,29 @@ const REJECTED_STATUSES = [400, 413, 422];
  * channel has it, nothing is queued: the caller sees false and retries.
  */
 export function createNotifier({
-  webhookUrl,
-  timeoutMs,
-  slack = null,
-  discord = null,
+  channels: targets = [],
   dryRun = false,
   timezone,
   logger = console,
   post = axios.post,
 }) {
   const channels = new Map();
-  const slackUrl = slack?.webhookUrl || webhookUrl;
-  if (slackUrl) addChannel('Slack', slackUrl, slack?.timeoutMs || timeoutMs, buildSlackPayload);
-  if (discord?.webhookUrl) addChannel('Discord', discord.webhookUrl, discord.timeoutMs, buildDiscordPayload);
+  for (const target of targets) addChannel(target);
 
   return {
-    async send({ app, title, message, level = 'danger', now = new Date() }) {
+    // `apps` is null for alerts about the monitor itself, which every app filter lets through.
+    async send({ app, title, message, level = 'danger', severity = level === 'warning' ? 'warning' : 'danger', apps = [app], now = new Date() }) {
       const prefix = dryRun ? '[Notify:dry-run]' : '[Notify]';
       logger.log(`${prefix} ${level.toUpperCase()} [${app}] ${title}: ${message.replace(/\n/g, ' | ')}`);
       if (dryRun || channels.size === 0) return true;
 
-      const alert = { app, title, message, level, at: now.getTime() };
-      const results = await Promise.all([...channels.values()].map(async (channel) => ({ channel, result: await channel.send(alert) })));
+      const alert = { app, title, message, level, severity, apps, at: now.getTime() };
+      const matching = [...channels.values()].filter(({ route }) => matchesRoute(route, alert));
+      if (matching.length === 0) {
+        logger.warn(`[Notify] No channel in ALERT_ROUTES matches "${title}" for ${app}.`);
+        return true;
+      }
+      const results = await Promise.all(matching.map(async (channel) => ({ channel, result: await channel.send(alert) })));
       if (!results.some(({ result }) => result === 'sent')) return false;
       for (const { channel, result } of results) {
         if (result === 'failed') channel.enqueue(alert);
@@ -76,7 +80,8 @@ export function createNotifier({
     },
   };
 
-  function addChannel(name, url, timeout = 10 * 1000, buildPayload) {
+  function addChannel({ name, type, url, timeoutMs: timeout = 10 * 1000, route = null }) {
+    const buildPayload = PAYLOADS[type];
     const pending = [];
     const stats = { sent: 0, failed: 0, consecutiveFailures: 0 };
     // One request at a time per channel keeps alerts in order, and keeps a check
@@ -114,6 +119,7 @@ export function createNotifier({
     }
 
     channels.set(name, {
+      route,
       pending,
       stats,
       flush: () => serialize(drain),
@@ -127,6 +133,11 @@ export function createNotifier({
       },
     });
   }
+}
+
+function matchesRoute(route, { severity, apps }) {
+  if (route?.levels && !route.levels.includes(severity)) return false;
+  return !route?.apps || apps === null || apps.some((app) => route.apps.includes(app));
 }
 
 function isAlert(value) {
@@ -176,6 +187,13 @@ export function buildDiscordPayload({ app, title, message, level, now, timezone 
     }],
   };
 }
+
+/** Plain JSON for other tools (n8n, Zapier, your own service). */
+export function buildWebhookPayload({ app, apps = [app], title, message, level, severity, now }) {
+  return { source: 'pm2-monitor', app, apps, title, message, level, severity, timestamp: now.toISOString() };
+}
+
+const PAYLOADS = { slack: buildSlackPayload, discord: buildDiscordPayload, webhook: buildWebhookPayload };
 
 export function formatTime(date, timezone) {
   return date.toLocaleString('en-US', { timeZone: timezone, timeZoneName: 'short' });

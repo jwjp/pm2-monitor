@@ -130,16 +130,21 @@ export function renderDashboardHtml({ host, port }) {
     .status-errored { background: rgba(239, 68, 68, 0.2); color: #f87171; }
     .status-stopped { background: rgba(100, 116, 139, 0.2); color: #94a3b8; }
     .status-other { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
-    .progress-bar-bg {
-      background: #334155;
-      height: 6px;
-      border-radius: 3px;
-      overflow: hidden;
-      margin-top: 6px;
-      width: 100px;
+    .spark { display: block; width: 140px; height: 28px; margin-top: 6px; overflow: visible; }
+    .spark path { fill: none; stroke: var(--primary); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .spark .base { stroke: var(--card-border); stroke-width: 1; }
+    .spark .cursor { stroke: var(--text-muted); stroke-width: 1; }
+    #tip {
+      position: fixed;
+      z-index: 50;
+      pointer-events: none;
+      background: var(--bg);
+      border: 1px solid var(--card-border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 0.75rem;
     }
-    .progress-bar-fill { height: 100%; background: var(--primary); transition: width 0.3s; }
-    .progress-bar-fill.danger { background: var(--danger); }
+    select.btn { font-family: inherit; }
     .app-name { font-weight: 600; color: var(--text); }
     .app-id { color: var(--text-muted); font-size: 0.75rem; margin-left: 6px; }
     .token-modal {
@@ -184,6 +189,11 @@ export function renderDashboardHtml({ host, port }) {
       </div>
       <div class="controls">
         <span id="last-updated">Updating...</span>
+        <select class="btn" id="range" aria-label="Range of the trend lines">
+          <option value="60">Last 60 checks</option>
+          <option value="360">Last 360 checks</option>
+          <option value="1440">Last 1440 checks</option>
+        </select>
         <button class="btn" id="btn-refresh">Refresh</button>
         <button class="btn" id="btn-token">Set Token</button>
       </div>
@@ -243,6 +253,8 @@ export function renderDashboardHtml({ host, port }) {
     </div>
   </div>
 
+  <div id="tip" hidden></div>
+
   <div class="token-modal" id="token-modal">
     <div class="token-box">
       <h3>Bearer Token Required</h3>
@@ -275,10 +287,11 @@ export function renderDashboardHtml({ host, port }) {
 
     async function loadData() {
       try {
-        const [statusRes, healthRes, alertsRes] = await Promise.all([
+        const [statusRes, healthRes, alertsRes, trendsRes] = await Promise.all([
           fetch('/status/latest', { headers: getAuthHeaders() }),
           fetch('/healthz', { headers: getAuthHeaders() }),
           fetch('/alerts', { headers: getAuthHeaders() }),
+          fetch('/status/trends?limit=' + document.getElementById('range').value, { headers: getAuthHeaders() }),
         ]);
 
         if (statusRes.status === 401 || healthRes.status === 401) {
@@ -293,7 +306,7 @@ export function renderDashboardHtml({ host, port }) {
         updateStats(snapshot, health);
         updateBadge(health);
         updateAlerts(await alertsRes.json());
-        updateTable(snapshot ? snapshot.processes : []);
+        updateTable(snapshot ? snapshot.processes : [], await trendsRes.json());
         document.getElementById('last-updated').textContent = 'Last successful check: ' + formatWhen(health.lastCycleAt) + (health.nextCheckAt ? ' · next: ' + formatWhen(health.nextCheckAt) : '');
       } catch (err) {
         setBadge('Monitor unreachable', 'bad');
@@ -323,7 +336,7 @@ export function renderDashboardHtml({ host, port }) {
 
     function updateAlerts(data) {
       const rows = [
-        ...data.alerts.map(a => [a.app + (a.pm_id === null ? '' : ' #' + a.pm_id), a.type + (a.detail ? ': ' + a.detail : '') + (a.delivered ? '' : ' (not delivered yet)'), formatWhen(a.since)]),
+        ...data.alerts.map(a => [a.app + (a.pm_id === null ? '' : ' #' + a.pm_id), (a.type === 'growth' ? 'memory growth' : a.type) + (a.detail ? ': ' + a.detail : '') + (a.delivered ? '' : ' (not delivered yet)'), formatWhen(a.since)]),
         ...data.incidents.map(i => [i.app, i.restarts + ' restart(s), ' + (i.stableSince ? 'up since ' + formatWhen(i.stableSince) : 'not stable yet'), '-']),
         ...data.muted.map(m => [m.app === '*' ? 'all apps' : m.app, 'muted until ' + formatWhen(m.until), '-']),
       ];
@@ -350,8 +363,57 @@ export function renderDashboardHtml({ host, port }) {
       return hrs + 'h ' + (min % 60) + 'm';
     }
 
-    function updateTable(processes) {
-      const tbody = document.getElementById('proc-tbody');
+    const tbody = document.getElementById('proc-tbody');
+    const tip = document.getElementById('tip');
+    const trends = new Map();
+    let trendTimes = [];
+
+    // A gap is left where a value could not be read. The axis starts at 0, and
+    // CPU reaches at least to 100%, so an idle app does not look busy.
+    function sparkline(key, field, label, unit, floor) {
+      const entry = trends.get(key);
+      const values = entry ? entry[field] : [];
+      const known = values.filter(v => v !== null);
+      if (known.length < 2) return '';
+      const top = Math.max(floor, ...known);
+      let path = '';
+      values.forEach((v, i) => {
+        if (v === null) return;
+        const point = (i / (values.length - 1) * 140).toFixed(1) + ' ' + (27 - v / top * 26).toFixed(1);
+        path += (i > 0 && values[i - 1] !== null ? 'L' : 'M') + point + (values[i + 1] == null ? 'h0.01' : '');
+      });
+      const text = label + ' trend: ' + Math.min(...known) + unit + ' to ' + Math.max(...known) + unit;
+      return '<svg class="spark" viewBox="0 0 140 28" role="img" aria-label="' + text + '" data-key="' + escapeHtml(key) + '" data-field="' + field + '" data-unit="' + unit + '">' +
+        '<rect width="140" height="28" fill="transparent"></rect><path class="base" d="M0 27.5H140"></path><path class="cursor" d=""></path><path d="' + path + '"></path></svg>';
+    }
+
+    function hideTip() {
+      tip.hidden = true;
+      document.querySelectorAll('.spark .cursor').forEach(cursor => cursor.setAttribute('d', ''));
+    }
+
+    tbody.addEventListener('mouseleave', hideTip);
+    tbody.addEventListener('mousemove', (event) => {
+      hideTip();
+      const svg = event.target.closest('.spark');
+      if (!svg) return;
+      const values = trends.get(svg.dataset.key)[svg.dataset.field];
+      const last = values.length - 1;
+      const box = svg.getBoundingClientRect();
+      const i = Math.min(last, Math.max(0, Math.round((event.clientX - box.left) / box.width * last)));
+      const x = (i / last * 140).toFixed(1);
+      svg.querySelector('.cursor').setAttribute('d', 'M' + x + ' 0V28');
+      tip.textContent = (values[i] === null ? 'not read' : values[i] + svg.dataset.unit) + ' · ' + formatWhen(trendTimes[i]);
+      tip.hidden = false;
+      tip.style.left = Math.min(event.clientX + 12, innerWidth - tip.offsetWidth - 8) + 'px';
+      tip.style.top = (box.top - tip.offsetHeight - 6) + 'px';
+    });
+
+    function updateTable(processes, data) {
+      hideTip();
+      trends.clear();
+      trendTimes = data.timestamps;
+      for (const entry of data.series) trends.set(entry.app + '#' + entry.pm_id, entry);
       if (!processes || processes.length === 0) {
         tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">No monitored processes found.</td></tr>';
         return;
@@ -363,9 +425,7 @@ export function renderDashboardHtml({ host, port }) {
         else if (p.status === 'errored') statusClass = 'status-errored';
         else if (p.status === 'stopped') statusClass = 'status-stopped';
 
-        const cpuVal = p.cpu !== null ? p.cpu : 0;
-        const cpuWidth = Math.min(100, Math.round(cpuVal));
-        const memVal = p.memory !== null ? p.memory : 0;
+        const key = p.name + '#' + p.pm_id;
 
         return \`<tr>
           <td><span class="app-name">\${escapeHtml(p.name)}</span><span class="app-id">#\${p.pm_id}</span></td>
@@ -373,20 +433,21 @@ export function renderDashboardHtml({ host, port }) {
           <td>\${p.restarts > 0 ? '<strong style="color:var(--warning)">' + p.restarts + '</strong>' : '0'}</td>
           <td>
             \${p.cpu !== null ? p.cpu + '%' : 'unknown'}
-            <div class="progress-bar-bg"><div class="progress-bar-fill \${cpuVal >= 80 ? 'danger' : ''}" style="width: \${cpuWidth}%"></div></div>
+            \${sparkline(key, 'cpu', 'CPU', '%', 100)}
           </td>
-          <td>\${p.memory !== null ? p.memory + ' MB' : 'unknown'}</td>
+          <td>\${p.memory !== null ? p.memory + ' MB' : 'unknown'}\${sparkline(key, 'memory', 'Memory', ' MB', 1)}</td>
           <td style="color: var(--text-muted)">\${p.pid || '-'}</td>
-          <td style="color: var(--text-muted)">\${formatUptime(p.uptimeStartedAt)}</td>
+          <td style="color: var(--text-muted)">\${p.status === 'online' ? formatUptime(p.uptimeStartedAt) : '-'}</td>
         </tr>\`;
       }).join('');
     }
 
     function escapeHtml(str) {
-      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
     document.getElementById('btn-refresh').onclick = loadData;
+    document.getElementById('range').onchange = loadData;
     document.getElementById('btn-token').onclick = () => {
       tokenInput.value = getToken();
       tokenModal.style.display = 'flex';

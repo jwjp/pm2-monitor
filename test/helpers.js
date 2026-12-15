@@ -26,7 +26,7 @@ export function memoryState(initial = null) {
 }
 
 /** Builds a monitor wired to an in-memory PM2 state, clock and notifier. */
-export function setup({ env = {}, processes = [], deliver = true, monitorState = null } = {}) {
+export function setup({ env = {}, processes = [], deliver = true, monitorState = null, history = null } = {}) {
   const { config, errors } = loadConfig({ DRY_RUN: 'true', ...env });
   if (errors.length) throw new Error(errors.join('\n'));
 
@@ -56,6 +56,7 @@ export function setup({ env = {}, processes = [], deliver = true, monitorState =
       if (!state.logs[file]) throw new Error(`ENOENT: no such file '${file}'`);
       return state.logs[file].slice(-lines);
     },
+    history,
     mutes: { load: async () => new Map(state.muted) },
     state: monitorState,
     now: () => state.clock,

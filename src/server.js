@@ -2,6 +2,7 @@ import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isLoopbackHost } from './config.js';
 import { renderDashboardHtml } from './dashboard.js';
+import { buildTrends } from './trends.js';
 
 const NO_ALERTS = { alerts: [], incidents: [], muted: [], channels: {} };
 // The page is self-contained: inline code only, requests only to this server, no framing.
@@ -20,6 +21,7 @@ const DASHBOARD_HEADERS = {
  *   GET /alerts              open alerts, incidents, mutes and delivery counters
  *   GET /status[?limit=N]    status history, newest first (array)
  *   GET /status/latest       the most recent snapshot, or null
+ *   GET /status/trends[?limit=N]  CPU and memory series of the last N snapshots
  */
 export function createStatusServer({ host, port, token, history, getState, getAlerts = () => NO_ALERTS, logger = console }) {
   const server = http.createServer((req, res) => {
@@ -37,7 +39,7 @@ export function createStatusServer({ host, port, token, history, getState, getAl
     const url = new URL(req.url || '/', 'http://localhost');
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
-    if (!['/', '/dashboard', '/healthz', '/metrics', '/alerts', '/status', '/status/latest'].includes(path)) {
+    if (!['/', '/dashboard', '/healthz', '/metrics', '/alerts', '/status', '/status/latest', '/status/trends'].includes(path)) {
       sendJson(res, 404, { error: 'Not Found' });
       return;
     }
@@ -83,7 +85,8 @@ export function createStatusServer({ host, port, token, history, getState, getAl
       sendJson(res, 400, { error: 'limit must be a positive integer.' });
       return;
     }
-    sendJson(res, 200, history.list(limit));
+    const snapshots = history.list(limit);
+    sendJson(res, 200, path === '/status/trends' ? buildTrends(snapshots) : snapshots);
   }
 
   function isAuthorized(req) {

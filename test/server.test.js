@@ -144,3 +144,11 @@ test('dashboard: the page may not be framed or load anything from elsewhere', as
   assert.match(policy, /default-src 'none'/);
   assert.match(policy, /frame-ancestors 'none'/);
 });
+
+test('trends: GET /status/trends returns series and validates limit', async () => {
+  const processes = [{ name: 'api', pm_id: 0, cpu: 1, memory: 2 }];
+  const base = await start({ host: '127.0.0.1', history: { list: (limit = 3) => Array(limit).fill({ timestamp: 't', processes }) } });
+  const body = await (await fetch(`${base}/status/trends?limit=2`)).json();
+  assert.deepEqual(body.series, [{ app: 'api', pm_id: 0, cpu: [1, 1], memory: [2, 2] }]);
+  assert.equal((await fetch(`${base}/status/trends?limit=x`)).status, 400);
+});

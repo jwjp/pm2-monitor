@@ -1,7 +1,7 @@
 # PM2 Monitor
 
 A small Node.js monitor for PM2-managed services. It checks process status,
-restart counts, CPU and memory, sends Slack/Discord alerts when something needs
+restart counts, CPU and memory, sends Slack, Discord or webhook alerts when something needs
 attention, and sends a follow-up when the problem clears.
 
 ## Features
@@ -12,8 +12,11 @@ attention, and sends a follow-up when the problem clears.
 - **One alert per problem.** Each problem is alerted once when it starts, then
   optionally as a reminder while it lasts (`ALERT_REPEAT_MS`), and once more
   when it is resolved. Crash loops do not flood the channel.
-- **Multi-channel alerts.** Supports both Slack and Discord webhooks, separately
-  or at the same time.
+- **Multi-channel alerts.** Slack, Discord and generic JSON webhooks, several of
+  each if needed, with routing by app and severity.
+- **Business hours.** Check around the clock, but send only serious alerts at
+  night and the rest as a summary in the morning.
+- **Memory growth detection** (opt-in) for leaks that stay below the threshold.
 - **Spike filtering.** CPU and memory alerts fire only after
   `RESOURCE_ALERT_SAMPLES` consecutive checks above the threshold. Individual
   apps can use a higher or lower limit (`APP_THRESHOLDS`).
@@ -24,8 +27,8 @@ attention, and sends a follow-up when the problem clears.
   message that names the variable, instead of falling back to a default without
   telling you.
 - **Built-in Web Dashboard.** A clean, responsive, zero-dependency HTML dashboard
-  served at `/` and `/dashboard` showing real-time process statuses, resource
-  gauges, and historical snapshots.
+  served at `/` and `/dashboard` showing process statuses, open problems, and
+  CPU and memory trends.
 - **Prometheus Metrics.** Exports metrics in the Prometheus text format at `/metrics`
   for seamless integration with Grafana and Prometheus scrapers.
 - **Error log excerpts** (opt-in, `RESTART_LOG_LINES`): restart alerts show the
@@ -92,11 +95,14 @@ The script also accepts `--once` and `--dry-run` directly:
 | Process Status Cleared | An instance with an open status alert moved to a status in `IGNORE_STATUSES` (e.g. `errored` → `stopped`). |
 | App Removed | Every instance of an app left the PM2 process list (`pm2 delete`, or PM2 restarted without it). Its open alerts are closed. Scaling down is not reported. |
 | High CPU / Memory Usage → Back to Normal | Above the threshold for `RESOURCE_ALERT_SAMPLES` checks in a row. |
+| Memory Keeps Growing → Memory Growth Stopped | Opt-in, see [Memory growth](#memory-growth). |
+| Off-Hours Summary | What was held back outside `BUSINESS_HOURS`. |
 | Monitoring Failed → Monitoring Recovered | `pm2 jlist` could not be run or parsed, or printed nothing. |
 
-With both Slack and Discord configured, an alert counts as sent once one of them
-has it. The other gets it from a queue (up to 100 alerts, kept in `STATE_FILE`)
-that is retried at every check, so neither channel receives an alert twice.
+With more than one channel configured, an alert counts as sent once one of them
+has it. A channel that missed it gets it from a queue (up to 100 alerts per
+channel, kept in `STATE_FILE`) that is retried at every check, so the working
+channels do not receive it twice.
 
 When more than `ALERT_GROUP_THRESHOLD` alerts with the same title come up in one
 check, they are sent as one message that lists the first line of each, without
@@ -124,6 +130,64 @@ Checks run only on the `CRON_SCHEDULE`; with the default business-hours
 schedule, a restart overnight is reported at the first check of the next
 morning (the alert says since when).
 
+## Channels and routing
+
+Each webhook variable is a channel. Add a suffix for more of the same kind:
+
+```bash
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...        # channel "slack"
+SLACK_WEBHOOK_URL_OPS=https://hooks.slack.com/services/...    # channel "slack.ops"
+WEBHOOK_URL=https://example.com/hook                          # channel "webhook"
+ALERT_ROUTES=slack.ops:levels=danger,webhook:apps=api|worker
+```
+
+A channel gets every alert unless `ALERT_ROUTES` limits it by `apps`, `levels`
+or both. The level is the severity of the problem:
+
+| Severity | Alerts |
+| --- | --- |
+| `danger` | Process Status Alert, Restart Failed, Monitoring Failed |
+| `warning` | Process Restart Detected, High CPU / Memory Usage, Memory Keeps Growing, App Removed, Off-Hours Summary |
+
+The message that a problem is over goes wherever the problem went. Alerts about
+the monitor itself pass every `apps` filter. A message that combines several apps
+goes to each channel that matches one of them, so do not rely on `apps` to hide
+one app from another team. App names cannot contain `:`, `,` or `|` here.
+
+`WEBHOOK_URL` receives a JSON `POST`:
+
+```json
+{"source":"pm2-monitor","app":"api","apps":["api"],"title":"Process Status Alert","message":"…","level":"danger","severity":"danger","timestamp":"2026-12-15T02:31:00.017Z"}
+```
+
+`level` is `good` when a problem is over.
+
+## Business hours
+
+By default, nothing is checked outside `CRON_SCHEDULE`. To watch around the clock
+without warnings at night:
+
+```bash
+CRON_SCHEDULE=* * * * *
+BUSINESS_HOURS=1-5 08:00-20:00
+```
+
+Outside these hours (in `CRON_TIMEZONE`) only `danger` alerts and their
+recoveries are sent. The rest is held, also across a restart of the monitor, and
+sent as one "Off-Hours Summary" at the first check of the next business hours. If
+you use a heartbeat service, change the schedule there too.
+
+## Memory growth
+
+`MEMORY_GROWTH_PERCENT=20` alerts when an instance's memory rose by at least 20%
+over `MEMORY_GROWTH_WINDOW_MS` and kept rising throughout. The window is split
+into six parts and the lowest value of each is compared, so garbage collection
+and an app that warms up and levels off do not count. The alert closes when memory
+stops rising or the process restarts. It uses the status history, so it needs
+`WEB_ENABLED=true`, a `MAX_HISTORY` that covers the window, and checks throughout
+the window: with the default schedule, nothing is detected in the first 6 hours of
+the day.
+
 ## Muting
 
 ```bash
@@ -142,9 +206,14 @@ make sure it matches `pm2 ls`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SLACK_WEBHOOK_URL` | required* | Slack Incoming Webhook URL. (*At least one of Slack or Discord is required unless `DRY_RUN`). |
+| `SLACK_WEBHOOK_URL` | required* | Slack Incoming Webhook URL. (*At least one Slack, Discord or generic webhook is required unless `DRY_RUN`). |
 | `DISCORD_WEBHOOK_URL` | empty | Optional Discord Webhook URL. Can be used instead of or alongside Slack. |
 | `DISCORD_TIMEOUT_MS` | `10000` | Discord webhook request timeout. |
+| `WEBHOOK_URL` | empty | Generic webhook that receives alerts as JSON. |
+| `WEBHOOK_TIMEOUT_MS` | `10000` | Generic webhook request timeout. |
+| `SLACK_WEBHOOK_URL_<NAME>`, `DISCORD_WEBHOOK_URL_<NAME>`, `WEBHOOK_URL_<NAME>` | empty | More channels of the same kind. `<NAME>` is upper case letters, digits and `_`. |
+| `ALERT_ROUTES` | empty | Which alerts a channel gets: `slack.ops:apps=api\|worker:levels=danger`, comma-separated. See [Channels and routing](#channels-and-routing). |
+| `BUSINESS_HOURS` | empty | Weekdays and times such as `1-5 08:00-20:00`. Outside them only `danger` alerts are sent. See [Business hours](#business-hours). |
 | `DRY_RUN` | `false` | Log alerts instead of sending them (same as `--dry-run`). |
 | `PM2_BIN` | `pm2` (`pm2.cmd` on Windows) | PM2 executable name or path. |
 | `CRON_SCHEDULE` | `*/1 8-19 * * 1-5` | Check schedule in node-cron syntax. |
@@ -157,6 +226,8 @@ make sure it matches `pm2 ls`.
 | `APP_THRESHOLDS` | empty | Per-app overrides, comma-separated: `api:cpu=95:memoryMb=1024, worker:memoryMb=200`. `cpu` and `memoryMb` are optional; an omitted one keeps the global threshold. App names cannot contain `:` or `,`. |
 | `RESOURCE_ALERT_SAMPLES` | `2` | Consecutive checks above a threshold before alerting. |
 | `RESOURCE_CLEAR_PERCENT` | `90` | An open CPU/memory alert clears at or below this percentage of its threshold. `100` clears it at the threshold itself. |
+| `MEMORY_GROWTH_PERCENT` | `0` (off) | Alert when memory keeps rising by this much over the window. See [Memory growth](#memory-growth). |
+| `MEMORY_GROWTH_WINDOW_MS` | `21600000` (6 h) | Window for memory growth (min 30 minutes). |
 | `ALERT_GROUP_THRESHOLD` | `5` | More alerts of one kind than this in one check are sent as one message; `0` never groups. |
 | `MUTE_FILE` | `./monitor-mutes.json` | File the mute commands write and the monitor reads. A relative path is relative to the project directory. |
 | `ALERT_REPEAT_MS` | `1800000` (30 min) | Reminder interval while a problem lasts; `0` turns reminders off. `THROTTLE_DURATION_MS` is accepted as the old name (values under 5 min are ignored with a warning). |
@@ -213,9 +284,10 @@ GET /metrics              Metrics in the Prometheus text format
 GET /alerts               Open alerts, incidents, mutes and delivery counters (JSON)
 GET /status[?limit=N]     Status snapshots, newest first (JSON)
 GET /status/latest        The most recent snapshot, or null
+GET /status/trends[?limit=N]  CPU and memory series per instance, oldest first (JSON, at most 120 points)
 ```
 
-Open `http://localhost:3031` in your browser to view the **Web Dashboard** with real-time status badges, CPU/memory progress meters, and process details. If `STATUS_TOKEN` is set, the dashboard provides a token entry dialog stored in local storage.
+Open `http://localhost:3031` in your browser to view the **Web Dashboard** with the state of the monitor, open problems, and CPU and memory trends of each process. If `STATUS_TOKEN` is set, the dashboard provides a token entry dialog stored in local storage.
 
 `/metrics` outputs standard Prometheus gauges and counters (`pm2_monitor_up`, `pm2_monitor_last_check_success`, `pm2_monitor_last_check_timestamp_seconds`, `pm2_process_status`, `pm2_process_cpu_percent`, `pm2_process_memory_bytes`, `pm2_process_restarts_total`, `pm2_process_uptime_seconds`, `pm2_monitor_open_alerts`, `pm2_monitor_notifications_total`, `pm2_monitor_notifications_pending`) for scraping with Prometheus or Grafana Agent. The `pm2_process_*` series are left out until the first check has finished and while PM2 cannot be read, so old values are not mistaken for current ones.
 
@@ -237,6 +309,13 @@ scheduled `--dry-run` serves the endpoint but writes neither file.
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit=5
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
+
+## Upgrading from 3.3
+
+Nothing to change. Extra channels, `ALERT_ROUTES`, `BUSINESS_HOURS` and
+`MEMORY_GROWTH_PERCENT` are opt-in. If your environment already has a variable
+named `WEBHOOK_URL` (or one starting with `WEBHOOK_URL_`, `SLACK_WEBHOOK_URL_` or
+`DISCORD_WEBHOOK_URL_`), it is now used as a channel.
 
 ## Upgrading from 3.2.1
 
@@ -352,7 +431,9 @@ src/logs.js        reads the end of an app's error log for restart alerts
 src/heartbeat.js   pings HEARTBEAT_URL after each successful check
 src/monitor.js     restart detection, follow-up checks, status/resource alerts
 src/alerts.js      alert state (start, reminder, resolve)
-src/notifier.js    Slack payloads and delivery (or dry-run logging)
+src/notifier.js    payloads, routing and delivery per channel (or dry-run logging)
+src/hours.js       business hours
+src/trends.js      trend series and memory growth detection
 src/history.js     in-memory status history persisted to a JSON file
 src/state.js       alert and incident state persisted across monitor restarts
 src/dashboard.js   self-contained HTML dashboard
@@ -363,7 +444,7 @@ test/              tests (npm test)
 
 ## Security notes
 
-- Do not commit real Slack webhook URLs. Keep `.env` private; `.env.example` is safe to commit.
+- Do not commit real webhook URLs. Keep `.env` private; `.env.example` is safe to commit.
 - `RESTART_LOG_LINES` sends lines of your apps' error logs to Slack. Enable it
   only if those logs do not contain secrets or personal data.
 - `status-history.json`, `monitor-state.json` and `monitor-mutes.json` are runtime data and are ignored by Git.

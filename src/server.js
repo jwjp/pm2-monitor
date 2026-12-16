@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isLoopbackHost } from './config.js';
-import { renderDashboardHtml } from './dashboard.js';
+import { DASHBOARD_HTML } from './dashboard.js';
 import { buildTrends } from './trends.js';
 
 const NO_ALERTS = { alerts: [], incidents: [], muted: [], channels: {} };
@@ -23,7 +23,7 @@ const DASHBOARD_HEADERS = {
  *   GET /status/latest       the most recent snapshot, or null
  *   GET /status/trends[?limit=N]  CPU and memory series of the last N snapshots
  */
-export function createStatusServer({ host, port, token, history, getState, getAlerts = () => NO_ALERTS, logger = console }) {
+export function createStatusServer({ host, token, history, getState, getAlerts = () => NO_ALERTS, logger = console }) {
   const server = http.createServer((req, res) => {
     try {
       route(req, res);
@@ -49,7 +49,7 @@ export function createStatusServer({ host, port, token, history, getState, getAl
       return;
     }
     if (path === '/' || path === '/dashboard') {
-      sendHtml(res, 200, renderDashboardHtml({ host, port }));
+      send(res, 200, DASHBOARD_HTML, 'text/html; charset=utf-8', DASHBOARD_HEADERS);
       return;
     }
     if (path === '/healthz') {
@@ -67,7 +67,7 @@ export function createStatusServer({ host, port, token, history, getState, getAl
     if (path === '/metrics') {
       const snapshot = history?.list(1)[0] ?? null;
       const state = getState();
-      sendText(res, 200, formatPrometheusMetrics({ snapshot, state, ...getAlerts() }), 'text/plain; version=0.0.4; charset=utf-8');
+      send(res, 200, formatPrometheusMetrics({ snapshot, state, ...getAlerts() }), 'text/plain; version=0.0.4; charset=utf-8');
       return;
     }
     if (path === '/alerts') {
@@ -100,106 +100,48 @@ export function createStatusServer({ host, port, token, history, getState, getAl
   return server;
 }
 
+/** Metrics in the Prometheus text format. A metric without samples is left out. */
 export function formatPrometheusMetrics({ snapshot, state, alerts = [], channels = {}, now = Date.now() }) {
-  const lines = [
-    '# HELP pm2_monitor_up 1 if the PM2 monitor is running.',
-    '# TYPE pm2_monitor_up gauge',
-    'pm2_monitor_up 1',
-    '# HELP pm2_monitor_watching_restarts Current number of apps being watched for stability.',
-    '# TYPE pm2_monitor_watching_restarts gauge',
-    `pm2_monitor_watching_restarts ${(state?.watchingRestarts || []).length}`,
-  ];
+  const lines = [];
+  const metric = (name, type, help, samples) => {
+    if (samples.length === 0) return;
+    lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`);
+    for (const [labels, value] of samples) {
+      const text = Object.entries(labels).map(([label, item]) => `${label}="${escapeProm(item)}"`).join(',');
+      lines.push(`${name}${text && `{${text}}`} ${value}`);
+    }
+  };
+  const single = (value) => [[{}, value]];
 
-  if (state?.lastCycleAt) {
-    const timestampSec = Math.floor(new Date(state.lastCycleAt).getTime() / 1000);
-    lines.push(
-      '# HELP pm2_monitor_last_check_timestamp_seconds Epoch timestamp of the last completed check.',
-      '# TYPE pm2_monitor_last_check_timestamp_seconds gauge',
-      `pm2_monitor_last_check_timestamp_seconds ${timestampSec}`,
-    );
-  }
+  metric('pm2_monitor_up', 'gauge', '1 if the PM2 monitor is running.', single(1));
+  metric('pm2_monitor_watching_restarts', 'gauge', 'Current number of apps being watched for stability.', single((state?.watchingRestarts ?? []).length));
+  metric('pm2_monitor_last_check_timestamp_seconds', 'gauge', 'Epoch timestamp of the last completed check.',
+    state?.lastCycleAt ? single(Math.floor(Date.parse(state.lastCycleAt) / 1000)) : []);
+  metric('pm2_monitor_last_check_success', 'gauge', '1 if the last check could read the PM2 process list, 0 if not.',
+    typeof state?.lastCheckOk === 'boolean' ? single(Number(state.lastCheckOk)) : []);
+  metric('pm2_monitor_open_alerts', 'gauge', 'Current number of open alert conditions.', single(alerts.length));
 
-  if (typeof state?.lastCheckOk === 'boolean') {
-    lines.push(
-      '# HELP pm2_monitor_last_check_success 1 if the last check could read the PM2 process list, 0 if not.',
-      '# TYPE pm2_monitor_last_check_success gauge',
-      `pm2_monitor_last_check_success ${state.lastCheckOk ? 1 : 0}`,
-    );
-  }
-
-  lines.push(
-    '# HELP pm2_monitor_open_alerts Current number of open alert conditions.',
-    '# TYPE pm2_monitor_open_alerts gauge',
-    `pm2_monitor_open_alerts ${alerts.length}`,
-  );
   const channelStats = Object.entries(channels);
-  if (channelStats.length > 0) {
-    lines.push(
-      '# HELP pm2_monitor_notifications_total Attempts to send a notification, by channel and result.',
-      '# TYPE pm2_monitor_notifications_total counter',
-      ...channelStats.flatMap(([name, { sent, failed }]) => [
-        `pm2_monitor_notifications_total{channel="${escapeProm(name)}",result="sent"} ${sent}`,
-        `pm2_monitor_notifications_total{channel="${escapeProm(name)}",result="failed"} ${failed}`,
-      ]),
-      '# HELP pm2_monitor_notifications_pending Notifications waiting to be sent to a channel again.',
-      '# TYPE pm2_monitor_notifications_pending gauge',
-      ...channelStats.map(([name, { pending }]) => `pm2_monitor_notifications_pending{channel="${escapeProm(name)}"} ${pending}`),
-    );
-  }
+  metric('pm2_monitor_notifications_total', 'counter', 'Attempts to send a notification, by channel and result.',
+    channelStats.flatMap(([channel, { sent, failed }]) => [[{ channel, result: 'sent' }, sent], [{ channel, result: 'failed' }, failed]]));
+  metric('pm2_monitor_notifications_pending', 'gauge', 'Notifications waiting to be sent to a channel again.',
+    channelStats.map(([channel, { pending }]) => [{ channel }, pending]));
 
   // After a failed check, or before the first one, the newest snapshot is old.
   // Leaving its values out makes them absent in Prometheus instead of wrong.
-  const processes = state?.lastCheckOk ? snapshot?.processes || [] : [];
-  if (processes.length > 0) {
-    lines.push(
-      '# HELP pm2_process_status Process online status (1=online, 0=other).',
-      '# TYPE pm2_process_status gauge',
-    );
-    for (const p of processes) {
-      lines.push(`pm2_process_status{app="${escapeProm(p.name)}",pm_id="${p.pm_id}",status="${escapeProm(p.status)}"} ${p.status === 'online' ? 1 : 0}`);
-    }
+  const processes = state?.lastCheckOk ? snapshot?.processes ?? [] : [];
+  const perProcess = (items, value) => items.map((p) => [{ app: p.name, pm_id: p.pm_id }, value(p)]);
+  const known = (field) => processes.filter((p) => typeof p[field] === 'number');
 
-    lines.push(
-      '# HELP pm2_process_cpu_percent Process CPU usage percent.',
-      '# TYPE pm2_process_cpu_percent gauge',
-    );
-    for (const p of processes) {
-      if (p.cpu !== null && p.cpu !== undefined) {
-        lines.push(`pm2_process_cpu_percent{app="${escapeProm(p.name)}",pm_id="${p.pm_id}"} ${p.cpu}`);
-      }
-    }
+  metric('pm2_process_status', 'gauge', 'Process online status (1=online, 0=other).',
+    processes.map((p) => [{ app: p.name, pm_id: p.pm_id, status: p.status }, p.status === 'online' ? 1 : 0]));
+  metric('pm2_process_cpu_percent', 'gauge', 'Process CPU usage percent.', perProcess(known('cpu'), (p) => p.cpu));
+  metric('pm2_process_memory_bytes', 'gauge', 'Process memory usage in bytes.', perProcess(known('memory'), (p) => Math.round(p.memory * 1024 * 1024)));
+  metric('pm2_process_restarts_total', 'counter', 'Process restart count.', perProcess(processes, (p) => p.restarts || 0));
+  metric('pm2_process_uptime_seconds', 'gauge', 'Process uptime in seconds.',
+    perProcess(processes.filter((p) => p.uptimeStartedAt && p.status === 'online'), (p) => Math.max(0, Math.floor((now - p.uptimeStartedAt) / 1000))));
 
-    lines.push(
-      '# HELP pm2_process_memory_bytes Process memory usage in bytes.',
-      '# TYPE pm2_process_memory_bytes gauge',
-    );
-    for (const p of processes) {
-      if (p.memory !== null && p.memory !== undefined) {
-        lines.push(`pm2_process_memory_bytes{app="${escapeProm(p.name)}",pm_id="${p.pm_id}"} ${Math.round(p.memory * 1024 * 1024)}`);
-      }
-    }
-
-    lines.push(
-      '# HELP pm2_process_restarts_total Process restart count.',
-      '# TYPE pm2_process_restarts_total counter',
-    );
-    for (const p of processes) {
-      lines.push(`pm2_process_restarts_total{app="${escapeProm(p.name)}",pm_id="${p.pm_id}"} ${p.restarts || 0}`);
-    }
-
-    lines.push(
-      '# HELP pm2_process_uptime_seconds Process uptime in seconds.',
-      '# TYPE pm2_process_uptime_seconds gauge',
-    );
-    for (const p of processes) {
-      if (p.uptimeStartedAt && p.status === 'online') {
-        const uptime = Math.max(0, Math.floor((now - p.uptimeStartedAt) / 1000));
-        lines.push(`pm2_process_uptime_seconds{app="${escapeProm(p.name)}",pm_id="${p.pm_id}"} ${uptime}`);
-      }
-    }
-  }
-
-  return lines.join('\n') + '\n';
+  return `${lines.join('\n')}\n`;
 }
 
 function escapeProm(str) {
@@ -207,30 +149,15 @@ function escapeProm(str) {
 }
 
 function sendJson(res, statusCode, body) {
-  const payload = JSON.stringify(body);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(payload),
-    'Cache-Control': 'no-store',
-  });
-  res.end(res.req?.method === 'HEAD' ? undefined : payload);
+  send(res, statusCode, JSON.stringify(body), 'application/json; charset=utf-8');
 }
 
-function sendText(res, statusCode, text, contentType = 'text/plain; charset=utf-8') {
+function send(res, statusCode, text, contentType, headers = {}) {
   res.writeHead(statusCode, {
+    ...headers,
     'Content-Type': contentType,
     'Content-Length': Buffer.byteLength(text),
     'Cache-Control': 'no-store',
   });
-  res.end(res.req?.method === 'HEAD' ? undefined : text);
-}
-
-function sendHtml(res, statusCode, html) {
-  res.writeHead(statusCode, {
-    ...DASHBOARD_HEADERS,
-    'Content-Type': 'text/html; charset=utf-8',
-    'Content-Length': Buffer.byteLength(html),
-    'Cache-Control': 'no-store',
-  });
-  res.end(res.req?.method === 'HEAD' ? undefined : html);
+  res.end(res.req.method === 'HEAD' ? undefined : text);
 }

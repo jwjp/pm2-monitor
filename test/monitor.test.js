@@ -688,6 +688,8 @@ test('formatDuration renders compact durations', () => {
   assert.equal(formatDuration(5 * MINUTE), '5m');
   assert.equal(formatDuration(125 * MINUTE), '2h 5m');
   assert.equal(formatDuration(120 * MINUTE), '2h');
+  assert.equal(formatDuration(24 * 60 * MINUTE), '1d');
+  assert.equal(formatDuration(51 * 60 * MINUTE), '2d 3h');
 });
 
 test('an app excluded since the last run is not reported as removed', async () => {

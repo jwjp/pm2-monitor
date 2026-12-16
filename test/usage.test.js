@@ -167,3 +167,13 @@ test('history: a failed save is retried inside the interval', async (t) => {
   await history.flush();
   assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf-8')), [{ timestamp: '1' }]);
 });
+
+test('history: damaged entries in the file are skipped', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm2-monitor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'history.json');
+  await fs.writeFile(file, JSON.stringify([null, { timestamp: '3' }, { timestamp: '2', processes: [] }, 'x']));
+  const history = createHistory({ file, maxEntries: 10, logger: silentLogger });
+  await history.load();
+  assert.deepEqual(history.list(), [{ timestamp: '2', processes: [] }]);
+});

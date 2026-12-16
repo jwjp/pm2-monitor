@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const ENTRY = fileURLToPath(new URL('../pm2-monitor.js', import.meta.url));
@@ -82,4 +83,37 @@ test('entry: settings are read from .env next to the script, and the environment
   assert.match(stdout, /Channels: Webhook, Webhook\.ops \(apps api, worker; levels danger\) \(dry run/, stderr);
   assert.match(stdout, /PM2 binary: no such pm2$/m);
   assert.match(stdout, /CPU > 60%/);
+});
+
+test('entry: a shutdown message during the first check ends the monitor', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm2-monitor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+  // Stands in for a slow PM2: answers once the test has sent the message.
+  const script = path.join(dir, 'slow.js');
+  await fs.writeFile(script, `const fs = require('fs'); const path = require('path');
+fs.writeFileSync(path.join(__dirname, 'started'), '');
+setInterval(() => { if (fs.existsSync(path.join(__dirname, 'go'))) { console.log('[]'); process.exit(0); } }, 50);
+`);
+  const windows = process.platform === 'win32';
+  const pm2 = path.join(dir, windows ? 'pm2.cmd' : 'pm2');
+  await fs.writeFile(pm2, windows ? `@"${process.execPath}" "${script}"\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${script}"\n`, { mode: 0o755 });
+
+  const child = spawn(process.execPath, [ENTRY, '--dry-run'], {
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: { ...process.env, PM2_BIN: pm2, PORT: '0', CRON_SCHEDULE: '0 0 1 1 *' },
+  });
+  t.after(() => child.kill());
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const exited = new Promise((resolve) => child.on('exit', resolve));
+
+  const started = path.join(dir, 'started');
+  while (child.exitCode === null && !await fs.access(started).then(() => true, () => false)) await sleep(50);
+  child.send('shutdown');
+  while (child.exitCode === null && !output.includes('Shutting down')) await sleep(50);
+  await fs.writeFile(path.join(dir, 'go'), '');
+
+  assert.equal(await exited, 0, output);
+  assert.doesNotMatch(output, /Next scheduled check/);
 });

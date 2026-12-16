@@ -14,10 +14,10 @@ export async function readLogTail(file, lines, { maxBytes = 64 * 1024 } = {}) {
   try {
     const { size } = await handle.stat();
     const length = Math.min(size, maxBytes);
-    const buffer = Buffer.alloc(length);
-    if (length > 0) await handle.read(buffer, 0, length, size - length);
+    // The log can be truncated (rotated) after stat(), so use only what was really read.
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(length), 0, length, size - length);
 
-    let text = buffer.toString('utf8');
+    let text = buffer.toString('utf8', 0, bytesRead);
     // A read that starts mid-file starts mid-line; that partial line is dropped.
     if (length < size) text = text.slice(text.indexOf('\n') + 1);
 

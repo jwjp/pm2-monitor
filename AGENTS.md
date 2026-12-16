@@ -51,13 +51,13 @@ src/notifier.js    createNotifier({ channels }).send(alert) -> Promise<boolean>;
                    per-channel retry queue, Slack, Discord and generic payloads
 src/hours.js       parseBusinessHours, isWithinHours; pure
 src/trends.js      buildTrends (series for the dashboard), detectMemoryGrowth; pure
-src/history.js     in-memory history (newest first), atomic JSON file persistence,
-                   saved at most every saveIntervalMs (flush({ force }) on shutdown)
-src/state.js       createMonitorState({ file, saveIntervalMs, now }): alert and
-                   incident state, same atomic write and retry rules as history
+src/json-file.js   writeJsonFile (atomic), createJsonSaver (serialized writes at most every
+                   saveIntervalMs, retried after a failure); used by the next three
+src/history.js     in-memory history (newest first), flush({ force }) on shutdown
+src/state.js       createMonitorState({ file, saveIntervalMs, now }): alert and incident state
 src/mutes.js       createMuteStore({ file }): load/mute/unmute; runMuteCommand() for the
                    command line; parseDuration
-src/dashboard.js   renderDashboardHtml({ host, port }): self-contained HTML dashboard
+src/dashboard.js   DASHBOARD_HTML: self-contained HTML dashboard
 src/server.js      createStatusServer({...}): /healthz, /status, /alerts, /metrics, /
                    and /dashboard
 test/helpers.js    setup(): monitor with fake PM2 state, clock, sleep and notifier.
@@ -157,7 +157,8 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     nobody received. Apps in `EXCLUDED_APPS` are dropped from the restored
     app list, so excluding one is not reported as "App Removed". An in-progress restart watch is not resumed after a process
     restart: the next check recovers the incident if the app is healthy, or
-    reports status if it is not. Shutdown force-saves before it waits for
+    reports status if it is not. Nothing is saved before the file was read, because
+    a shutdown can arrive during the first check. Shutdown force-saves before it waits for
     watches, then again after they settle. `STATE_SAVE_INTERVAL_MS` defaults
     to 0 because the file is small and a missed save is a missed or repeated
     alert.
@@ -204,6 +205,10 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
 - **Windows + PM2**: `pm2` is a `.cmd` shim, so `src/pm2.js` runs it as
   `cmd.exe /d /s /c ""<PM2_BIN>" jlist"` with `windowsVerbatimArguments`. The
   double quoting is deliberate; it keeps `PM2_BIN` paths with spaces working.
+- **A hung `pm2 jlist` on Windows** has to be ended through the children of
+  `cmd.exe`; the `timeout` option of `execFile` ends only `cmd.exe` and leaves
+  PM2's `node` process behind at every check. Do not use `taskkill /T` for this:
+  `jlist` may have started the PM2 daemon, which is in the same process tree.
 - **Empty `pm2 jlist` output is an error**, not an empty list (PM2 prints `[]`
   for that). Treating it as a list would report every app as removed.
 - **`pm2 jlist` may print notices** (`[PM2] In-memory PM2 is out-of-date`)

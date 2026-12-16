@@ -1,8 +1,5 @@
-/**
- * Generates a self-contained, dependency-free dashboard HTML page for PM2 Monitor.
- */
-export function renderDashboardHtml({ host, port }) {
-  return `<!DOCTYPE html>
+/** The dashboard: one self-contained HTML page that reads the JSON endpoints. */
+export const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -261,7 +258,7 @@ export function renderDashboardHtml({ host, port }) {
       <p style="font-size: 0.875rem; color: var(--text-muted); margin-bottom: 14px;">
         This monitor requires an authentication token to access status information.
       </p>
-      <input type="password" id="token-input" placeholder="Enter STATUS_TOKEN" />
+      <input type="password" id="token-input" placeholder="Enter STATUS_TOKEN" aria-label="STATUS_TOKEN" />
       <div class="token-actions">
         <button class="btn" id="token-cancel">Cancel</button>
         <button class="btn btn-primary" id="token-save">Save Token</button>
@@ -360,6 +357,7 @@ export function renderDashboardHtml({ host, port }) {
       const min = Math.floor(sec / 60);
       if (min < 60) return min + 'm';
       const hrs = Math.floor(min / 60);
+      if (hrs >= 24) return Math.floor(hrs / 24) + 'd ' + (hrs % 24) + 'h';
       return hrs + 'h ' + (min % 60) + 'm';
     }
 
@@ -460,9 +458,15 @@ export function renderDashboardHtml({ host, port }) {
       loadData();
     };
 
+    tokenInput.onkeydown = (event) => {
+      if (event.key === 'Enter') document.getElementById('token-save').click();
+    };
+
+    // A tab in the background does not poll; it catches up when it is shown again.
     loadData();
-    setInterval(loadData, 10000);
+    setInterval(() => { if (!document.hidden) loadData(); }, 10000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadData(); });
   </script>
 </body>
-</html>`;
-}
+</html>
+`;

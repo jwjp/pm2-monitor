@@ -26,8 +26,7 @@ test('state: saved at most every saveIntervalMs, and always when forced', async 
   assert.equal((await saved()).n, 3);
 
   clock = 61000;
-  await store.save({ version: 1, n: 4 });
-  await store.flush({ force: true });
+  await store.save({ version: 1, n: 4 }, { force: true });
   assert.equal((await saved()).n, 4);
 });
 
@@ -94,4 +93,11 @@ test('memoryState clones snapshots so later edits do not rewrite history', async
   snapshot.alerts.push({ key: 'b' });
   assert.equal(store.box.saved.alerts.length, 1);
   assert.equal(store.box.saves, 1);
+});
+
+test('state: stopping before the saved state was read does not overwrite it', async () => {
+  const saved = { version: 1, restartBaseline: { 'api#0': 7 } };
+  const monitorState = memoryState(saved);
+  await setup({ monitorState }).monitor.stop();
+  assert.equal(monitorState.box.saved, saved);
 });

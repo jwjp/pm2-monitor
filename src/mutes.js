@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { writeJsonFile } from './json-file.js';
 
 /** Key that mutes every app, and the monitor's own "Monitoring Failed". */
 export const ALL_APPS = '*';
@@ -32,11 +33,7 @@ export function createMuteStore({ file, now = () => Date.now(), logger = console
     return new Map(Object.entries(parsed).filter(([, until]) => Number.isFinite(until) && until > now()));
   }
 
-  async function write(mutes) {
-    const tmpFile = `${file}.${process.pid}.tmp`;
-    await fs.writeFile(tmpFile, `${JSON.stringify(Object.fromEntries(mutes))}\n`);
-    await fs.rename(tmpFile, file);
-  }
+  const write = (mutes) => writeJsonFile(file, JSON.stringify(Object.fromEntries(mutes)));
 
   return {
     /** Active mutes. An unreadable file mutes nothing: a lost mute is better than a lost alert. */

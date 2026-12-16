@@ -98,20 +98,14 @@ async function main() {
   const getState = () => ({ ...monitor.getState(), nextCheckAt: task?.getNextRun()?.toISOString() ?? null });
   const server = config.web.enabled ? startServer(config, history, { getState, getAlerts: monitor.getAlerts }) : null;
 
-  // With no state file this only records restart counts. A saved file continues
-  // open alerts and reports restarts that happened while this process was down.
-  await monitor.runCycle();
-  const runScheduled = () => monitor.runCycle().catch((error) => console.error(`[Error] Check failed: ${error.stack || error.message}`));
-  task = cron.schedule(config.schedule, runScheduled, { timezone: config.timezone, name: 'pm2-monitor' });
-  const next = task.getNextRun();
-  console.log(`[Info] Next scheduled check: ${next ? next.toISOString() : 'none'}`);
-
+  // Before the first check, so a stop during it also ends cleanly. PM2's
+  // 'shutdown' message would otherwise be lost, and PM2 would wait for kill_timeout.
   let shuttingDown = false;
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Info] Received ${signal}. Shutting down.`);
-    await task.stop();
+    await task?.stop();
     // Save first. monitor.stop() waits for restart watches, and a watch blocked
     // in `pm2 jlist` can outlast PM2's kill_timeout. History is not rewritten
     // on every check, so this is the copy that has to land. Stop also force-saves
@@ -134,11 +128,20 @@ async function main() {
     if (message === 'shutdown') shutdown('shutdown message');
   });
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  // With no state file this only records restart counts. A saved file continues
+  // open alerts and reports restarts that happened while this process was down.
+  await monitor.runCycle();
+  if (shuttingDown) return;
+  const runScheduled = () => monitor.runCycle().catch((error) => console.error(`[Error] Check failed: ${error.stack || error.message}`));
+  task = cron.schedule(config.schedule, runScheduled, { timezone: config.timezone, name: 'pm2-monitor' });
+  const next = task.getNextRun();
+  console.log(`[Info] Next scheduled check: ${next ? next.toISOString() : 'none'}`);
 }
 
 function startServer(config, history, { getState, getAlerts }) {
   const { host, port, token } = config.web;
-  const server = createStatusServer({ host, port, token, history, getState, getAlerts });
+  const server = createStatusServer({ host, token, history, getState, getAlerts });
 
   server.on('error', (error) => {
     console.error(`[Error] Status server failed: ${error.message}`);

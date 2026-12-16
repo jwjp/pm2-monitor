@@ -43,6 +43,7 @@ export function createMonitor({
   let lastCycleAt = null;
   let lastCheckOk = null; // null until the first check of this process has finished
   let stateRestored = false;
+  let stateReady = false; // Restoring has finished; before that a save would erase the file.
 
   // Whether alerts since the last check reached a channel, and for how many
   // checks in a row none did. Used to pause the heartbeat.
@@ -144,7 +145,7 @@ export function createMonitor({
 
   // A failed save must not fail the check. The store already logs IO errors.
   async function saveState({ force = false } = {}) {
-    if (!state) return;
+    if (!state || !stateReady) return;
     try {
       await state.save(snapshot(), { force });
     } catch (error) {
@@ -164,6 +165,8 @@ export function createMonitor({
       applySavedState(saved);
     } catch (error) {
       logger.error(`[Error] Failed to restore monitor state: ${error.message}`);
+    } finally {
+      stateReady = true;
     }
   }
 
@@ -899,6 +902,7 @@ export function formatDuration(ms) {
   const totalMinutes = Math.floor(totalSeconds / 60);
   if (totalMinutes < 60) return `${totalMinutes}m`;
   const hours = Math.floor(totalMinutes / 60);
+  if (hours >= 24) return hours % 24 ? `${Math.floor(hours / 24)}d ${hours % 24}h` : `${hours / 24}d`;
   const minutes = totalMinutes % 60;
   return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
 }

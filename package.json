@@ -1,6 +1,6 @@
 {
   "name": "pm2-monitor",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "description": "Monitors PM2 processes and sends Slack and Discord alerts for restarts, status problems and high resource usage.",
   "main": "pm2-monitor.js",
   "type": "module",
@@ -15,8 +15,7 @@
     "unmute": "node pm2-monitor.js unmute",
     "test": "node --test",
     "test:pm2": "node --test integration/pm2.mjs",
-    "check": "node --check pm2-monitor.js && node --test",
-    "audit": "npm audit"
+    "check": "node --check pm2-monitor.js && node --test"
   },
   "author": "",
   "license": "Unlicense",

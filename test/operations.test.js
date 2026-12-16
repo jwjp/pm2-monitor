@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { loadConfig } from '../src/config.js';
-import { parseJlist } from '../src/pm2.js';
+import { listPm2Processes, parseJlist } from '../src/pm2.js';
 import { readLogTail } from '../src/logs.js';
 import { createHeartbeat } from '../src/heartbeat.js';
 
@@ -94,4 +95,31 @@ test('heartbeat: failures do not throw, are logged once, and hide the URL token'
   assert.match(logs[0], /Heartbeat to https:\/\/hc-ping\.com failed/);
   assert.match(logs[1], /delivered again/);
   assert.ok(logs.every((line) => !line.includes('secret-uuid')));
+});
+
+test('pm2: a hung jlist is stopped together with the process behind the Windows shim', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm2 monitor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const pidFile = path.join(dir, 'pid');
+  const script = path.join(dir, 'hang.js');
+  await fs.writeFile(script, "require('fs').writeFileSync(require('path').join(__dirname, 'pid'), String(process.pid)); setInterval(() => {}, 1000);\n");
+  const windows = process.platform === 'win32';
+  const pm2Bin = path.join(dir, windows ? 'pm2.cmd' : 'pm2');
+  await fs.writeFile(pm2Bin, windows ? `@"${process.execPath}" "${script}"\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${script}"\n`, { mode: 0o755 });
+
+  await assert.rejects(listPm2Processes({ pm2Bin, excludedApps: [] }, { timeoutMs: 3000 }), /did not answer within 3 seconds/);
+
+  const pid = Number(await fs.readFile(pidFile, 'utf-8'));
+  assert.ok(pid > 0);
+  const isRunning = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  t.after(() => { if (isRunning()) process.kill(pid); });
+  for (let i = 0; i < 20 && isRunning(); i += 1) await sleep(100);
+  assert.equal(isRunning(), false);
 });

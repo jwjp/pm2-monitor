@@ -310,6 +310,15 @@ curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
 
+## Upgrading from 3.5.0
+
+Nothing to change.
+
+- On Windows, a `pm2 jlist` that does not answer within 30 seconds is now
+  stopped completely. Each one used to leave a `node` process behind.
+- Durations of a day or more are shown as `2d 3h` instead of `51h`.
+- `npm run audit` is gone; use `npm audit`.
+
 ## Upgrading from 3.4
 
 - **Results of restart checks are grouped too**, when more than
@@ -440,6 +449,7 @@ src/alerts.js      alert state (start, reminder, resolve)
 src/notifier.js    payloads, routing and delivery per channel (or dry-run logging)
 src/hours.js       business hours
 src/trends.js      trend series and memory growth detection
+src/json-file.js   atomic, rate-limited JSON file writes
 src/history.js     in-memory status history persisted to a JSON file
 src/state.js       alert and incident state persisted across monitor restarts
 src/dashboard.js   self-contained HTML dashboard

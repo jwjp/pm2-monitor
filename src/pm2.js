@@ -3,19 +3,16 @@ import { promisify } from 'node:util';
 
 const execFile = promisify(callbackExecFile);
 
-const EXEC_OPTIONS = {
-  windowsHide: true,
-  maxBuffer: 20 * 1024 * 1024,
-  timeout: 30 * 1000,
-};
+const JLIST_TIMEOUT_MS = 30 * 1000;
+const EXEC_OPTIONS = { windowsHide: true, maxBuffer: 20 * 1024 * 1024 };
 
 /**
  * Runs `pm2 jlist` and returns the normalized, filtered process list. With a
  * `usageReader` (see src/usage.js), CPU and memory that PM2 could not read are
  * filled in from the operating system.
  */
-export async function listPm2Processes({ pm2Bin, excludedApps }, { usageReader = null, logger = console } = {}) {
-  const stdout = await runJlist(pm2Bin);
+export async function listPm2Processes({ pm2Bin, excludedApps }, { usageReader = null, logger = console, timeoutMs = JLIST_TIMEOUT_MS } = {}) {
+  const stdout = await runJlist(pm2Bin, timeoutMs);
   const processes = parseJlist(stdout, excludedApps);
   if (usageReader) await fillMissingUsage(processes, usageReader, logger);
   return processes;
@@ -73,11 +70,12 @@ function markUsageUnknown(proc) {
   proc.memory = null;
 }
 
-async function runJlist(pm2Bin) {
+async function runJlist(pm2Bin, timeoutMs) {
   if (process.platform !== 'win32') {
     try {
-      return (await execFile(pm2Bin, ['jlist'], EXEC_OPTIONS)).stdout;
+      return (await execFile(pm2Bin, ['jlist'], { ...EXEC_OPTIONS, timeout: timeoutMs })).stdout;
     } catch (error) {
+      if (error.killed && error.signal) throw jlistTimeoutError(pm2Bin, timeoutMs);
       throw jlistError(pm2Bin, error.stderr || error.message);
     }
   }
@@ -87,13 +85,57 @@ async function runJlist(pm2Bin) {
   // Output is read as bytes: PM2 writes UTF-8, but cmd.exe's own messages
   // ("... is not recognized") use the console code page, e.g. CP949 on Korean Windows.
   const options = { ...EXEC_OPTIONS, windowsVerbatimArguments: true, encoding: 'buffer' };
+  const running = execFile(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${pm2Bin}" jlist"`], options);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killShim(running.child);
+  }, timeoutMs);
   try {
-    const { stdout } = await execFile(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${pm2Bin}" jlist"`], options);
+    const { stdout } = await running;
     return stdout.toString('utf8');
   } catch (error) {
+    if (timedOut) throw jlistTimeoutError(pm2Bin, timeoutMs);
     const stderr = Buffer.isBuffer(error.stderr) && error.stderr.length > 0 ? await decodeConsoleOutput(error.stderr) : '';
     throw jlistError(pm2Bin, stderr || error.message);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+// Stops the direct children of cmd.exe, i.e. the PM2 command line. Not the whole
+// tree (`taskkill /T`): when no PM2 daemon was running, `pm2 jlist` started one,
+// and that has to survive. Windows reuses pids, so an older process that names
+// this pid as its parent belongs to someone else.
+const KILL_CHILDREN_SCRIPT = [
+  '$ErrorActionPreference = "SilentlyContinue"',
+  '$shim = Get-CimInstance Win32_Process -Filter "ProcessId=$env:PM2_MONITOR_PID"',
+  'if ($shim) {',
+  '  Get-CimInstance Win32_Process -Filter "ParentProcessId=$env:PM2_MONITOR_PID" |',
+  '    Where-Object { $_.Name -ne "conhost.exe" -and $_.CreationDate -ge $shim.CreationDate } |',
+  '    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }',
+  '}',
+].join('\n');
+
+/**
+ * Ends a `pm2 jlist` that does not answer. Killing only cmd.exe, as the
+ * `timeout` option of execFile does, leaves PM2's own process behind, one more
+ * at every check while the daemon hangs.
+ */
+async function killShim(child) {
+  await execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', KILL_CHILDREN_SCRIPT], {
+    windowsHide: true,
+    timeout: 15 * 1000,
+    env: { ...process.env, PM2_MONITOR_PID: String(child.pid) },
+  }).catch(() => {}); // Best effort; cmd.exe is ended below in any case.
+  child.kill();
+  // A survivor would hold the pipes open, and the check would never finish.
+  child.stdout.destroy();
+  child.stderr.destroy();
+}
+
+function jlistTimeoutError(pm2Bin, timeoutMs) {
+  return new Error(`'${pm2Bin} jlist' did not answer within ${timeoutMs / 1000} seconds and was stopped. The PM2 daemon may be hung.`);
 }
 
 function jlistError(pm2Bin, detail) {
@@ -107,6 +149,7 @@ const CODE_PAGE_LABELS = {
   1250: 'windows-1250', 1251: 'windows-1251', 1252: 'windows-1252', 1253: 'windows-1253',
   1254: 'windows-1254', 1255: 'windows-1255', 1256: 'windows-1256', 1257: 'windows-1257', 1258: 'windows-1258',
 };
+
 /** Decodes cmd.exe output: UTF-8 when valid, otherwise the console code page. */
 export async function decodeConsoleOutput(bytes, getCodePage = readConsoleCodePage) {
   try {

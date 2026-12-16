@@ -59,3 +59,27 @@ test('trends: memory growth needs a steady rise over the whole window', () => {
   assert.equal(run((m) => 100 + m, { minutes: 30 }), null); // half of the window is missing
   assert.equal(run((m) => 100 + m, { pidAt: (m) => (m < 30 ? 2 : 1) }), 'steady'); // restarted
 });
+
+test('config: warns when the history can never cover the memory growth window', () => {
+  const warnings = (env) => {
+    const result = loadConfig({ DRY_RUN: 'true', MEMORY_GROWTH_PERCENT: '20', ...env });
+    assert.deepEqual(result.errors, []);
+    return result.warnings.filter((text) => text.startsWith('MEMORY_GROWTH_PERCENT has no effect'));
+  };
+  assert.equal(warnings({}).length, 0);
+  assert.equal(warnings({ MAX_HISTORY: '400' }).length, 0);
+  assert.equal(warnings({ CRON_SCHEDULE: '*/10 * * * * *', MAX_HISTORY: '2160' }).length, 0);
+  assert.equal(warnings({ CRON_SCHEDULE: '* * * * * *', MAX_HISTORY: '100000' }).length, 0);
+
+  assert.equal(warnings({ CRON_SCHEDULE: '*/10 * * * * *' }).length, 1); // 1440 checks are 4 hours
+  assert.equal(warnings({ CRON_SCHEDULE: '0 */2 * * *' }).length, 1); // one check per two parts
+  assert.equal(warnings({ MEMORY_GROWTH_WINDOW_MS: String(20 * 60 * 60 * 1000) }).length, 1); // a night in between
+  assert.equal(warnings({ CRON_SCHEDULE: '*/10 * * * * *', MEMORY_GROWTH_PERCENT: '0' }).length, 0);
+});
+
+test('config: STATUS_ALLOWED_HOSTS takes plain host names', () => {
+  const { config, errors } = loadConfig({ DRY_RUN: 'true', STATUS_ALLOWED_HOSTS: 'Monitor.Example.com, host.docker.internal' });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(config.web.allowedHosts, ['monitor.example.com', 'host.docker.internal']);
+  assert.match(loadConfig({ DRY_RUN: 'true', STATUS_ALLOWED_HOSTS: 'http://a:80' }).errors[0], /STATUS_ALLOWED_HOSTS/);
+});

@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import net from 'node:net';
 import { createStatusServer } from '../src/server.js';
 import { silentLogger } from './helpers.js';
@@ -30,7 +31,7 @@ test('a malformed Host header does not crash the server', async () => {
     socket.on('error', reject);
   });
 
-  assert.match(reply, /^HTTP\/1\.1 (200|400)/);
+  assert.match(reply, /^HTTP\/1\.1 (400|403)/);
   const health = await fetch(`${base}/healthz`);
   assert.equal(health.status, 200);
 });
@@ -151,4 +152,30 @@ test('trends: GET /status/trends returns series and validates limit', async () =
   const body = await (await fetch(`${base}/status/trends?limit=2`)).json();
   assert.deepEqual(body.series, [{ app: 'api', pm_id: 0, cpu: [1, 1], memory: [2, 2] }]);
   assert.equal((await fetch(`${base}/status/trends?limit=x`)).status, 400);
+});
+
+test('without a token, only loopback and allowed Host names may read the status', async () => {
+  // fetch() does not allow setting Host.
+  const get = (base, path, host) => new Promise((resolve, reject) => {
+    http.get(`${base}${path}`, { headers: { Host: host } }, (res) => {
+      let body = '';
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, body: body && JSON.parse(body) }));
+    }).on('error', reject);
+  });
+
+  const base = await start({ host: '127.0.0.1', allowedHosts: ['monitor.example.com'] });
+  for (const host of ['127.0.0.1:3031', 'LOCALHOST', '[::1]:3031', 'monitor.example.com']) {
+    assert.equal((await get(base, '/status', host)).status, 200, host);
+  }
+  for (const path of ['/status', '/status/latest', '/status/trends', '/alerts', '/metrics']) {
+    assert.equal((await get(base, path, 'evil.example:3031')).status, 403, path);
+  }
+  const health = await get(base, '/healthz', 'evil.example');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.watchingRestarts, undefined);
+
+  // A web page cannot know the token, so any Host may be used with one.
+  const locked = await start({ host: '127.0.0.1', token: 's3cret' });
+  assert.equal((await get(locked, '/status', 'proxy.example')).status, 401);
 });

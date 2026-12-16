@@ -50,7 +50,8 @@ src/alerts.js      AlertTracker: per-condition state (fire / repeat / resolve)
 src/notifier.js    createNotifier({ channels }).send(alert) -> Promise<boolean>; routing,
                    per-channel retry queue, Slack, Discord and generic payloads
 src/hours.js       parseBusinessHours, isWithinHours; pure
-src/trends.js      buildTrends (series for the dashboard), detectMemoryGrowth; pure
+src/trends.js      buildTrends (series for the dashboard), detectMemoryGrowth,
+                   canDetectGrowth (can history and schedule cover the window?); pure
 src/json-file.js   writeJsonFile (atomic), createJsonSaver (serialized writes at most every
                    saveIntervalMs, retried after a failure); used by the next three
 src/history.js     in-memory history (newest first), flush({ force }) on shutdown
@@ -144,7 +145,8 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
 11. **HTTP server**: parse URLs against a fixed base (`http://localhost`), never
     the `Host` header (a malformed Host used to crash the process). `/status`,
     `/alerts` and `/metrics` need a Bearer token compared with `timingSafeEqual`, or a loopback bind
-    address when no token is set. Do not accept tokens in query strings. `/` and
+    address when no token is set. Without a token the `Host` header must also be a
+    loopback name or in `STATUS_ALLOWED_HOSTS`, against DNS rebinding. Do not accept tokens in query strings. `/` and
     `/dashboard` serve a self-contained web dashboard.
 12. **Monitor state** (`src/state.js`) is the alert machine, separate from the
     status history. It stores restart baselines, `AlertTracker` entries

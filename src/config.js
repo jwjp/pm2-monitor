@@ -1,9 +1,11 @@
 import cron from 'node-cron';
 import { parseBusinessHours } from './hours.js';
+import { canDetectGrowth } from './trends.js';
 
 const TRUE_VALUES = ['1', 'true', 'yes', 'on'];
 const FALSE_VALUES = ['0', 'false', 'no', 'off'];
 const MINUTE_MS = 60 * 1000;
+const MAX_PREVIEW_RUNS = 20000;
 const LEGACY_MIN_REPEAT_MS = 5 * MINUTE_MS;
 
 const SEVERITIES = ['danger', 'warning'];
@@ -86,6 +88,15 @@ export function loadConfig(env = process.env, argv = []) {
     if (unknown.length > 0) {
       errors.push(`IGNORE_STATUSES may only contain ${IGNORABLE_STATUSES.join(', ')} (got "${unknown.join(', ')}").`);
       return [];
+    }
+    return values;
+  };
+
+  const allowedHosts = () => {
+    const values = list('STATUS_ALLOWED_HOSTS', []).map((value) => value.toLowerCase());
+    const invalid = values.filter((value) => !/^[a-z0-9._-]+$/.test(value));
+    if (invalid.length > 0) {
+      errors.push(`STATUS_ALLOWED_HOSTS must be host names without scheme or port, e.g. "monitor.example.com" (got "${invalid.join(', ')}").`);
     }
     return values;
   };
@@ -261,6 +272,8 @@ export function loadConfig(env = process.env, argv = []) {
       host: string('HOST', '127.0.0.1'),
       port: number('PORT', 3031, { min: 0, max: 65535, integer: true }),
       token: read('STATUS_TOKEN'),
+      // Host headers accepted besides loopback names while no token is set.
+      allowedHosts: allowedHosts(),
       historyFile: string('STATUS_LOG_FILE', './status-history.json'),
       maxHistory: number('MAX_HISTORY', 1440, { min: 1, integer: true }),
       saveIntervalMs: number('STATUS_SAVE_INTERVAL_MS', 5 * MINUTE_MS, { min: 0 }),
@@ -292,7 +305,22 @@ export function loadConfig(env = process.env, argv = []) {
     errors.push(`CRON_TIMEZONE is not a valid IANA time zone: "${config.timezone}".`);
   }
 
+  if (errors.length === 0 && !runOnce && config.memoryGrowth.percent > 0 && !coversGrowthWindow(config)) {
+    warnings.push(`MEMORY_GROWTH_PERCENT has no effect: MAX_HISTORY=${config.web.maxHistory} checks on CRON_SCHEDULE="${config.schedule}" never cover MEMORY_GROWTH_WINDOW_MS=${config.memoryGrowth.windowMs}. Change one of them, for example raise MAX_HISTORY or shorten the window.`);
+  }
+
   return { config, errors, warnings };
+}
+
+function coversGrowthWindow({ schedule, timezone, memoryGrowth: { windowMs }, web: { maxHistory } }) {
+  const task = cron.createTask(schedule, () => {}, { timezone });
+  // More than one history length, because the next checks may be the last ones before a night.
+  const count = Math.min(3 * (maxHistory + 1), MAX_PREVIEW_RUNS);
+  const runs = task.getNextRuns(count).map((date) => date.getTime());
+  task.destroy();
+  // Too short a preview to judge, with a very long history: no false warning.
+  if (count === MAX_PREVIEW_RUNS && runs.at(-1) - runs[0] < 2 * windowMs) return true;
+  return canDetectGrowth(runs, { maxHistory, windowMs });
 }
 
 export function isValidSlackWebhookUrl(value) {

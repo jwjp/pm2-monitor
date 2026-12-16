@@ -186,7 +186,7 @@ and an app that warms up and levels off do not count. The alert closes when memo
 stops rising or the process restarts. It uses the status history, so it needs
 `WEB_ENABLED=true`, a `MAX_HISTORY` that covers the window, and checks throughout
 the window: with the default schedule, nothing is detected in the first 6 hours of
-the day.
+the day. If the settings can never cover it, a warning is printed at startup.
 
 ## Muting
 
@@ -247,6 +247,7 @@ make sure it matches `pm2 ls`.
 | `MAX_HISTORY` | `1440` | Number of snapshots to keep. |
 | `STATUS_SAVE_INTERVAL_MS` | `300000` (5 min) | How often the history file is rewritten; `0` saves after every check. Unsaved snapshots are written on shutdown. |
 | `STATUS_TOKEN` | empty | Bearer token for `/status`. Required when `HOST` is not a loopback address. |
+| `STATUS_ALLOWED_HOSTS` | empty | Comma-separated host names, without port, that may be used to reach the status endpoint besides `localhost`, `127.0.0.1` and `[::1]`. Only used without `STATUS_TOKEN`. |
 | `STATE_FILE` | `./monitor-state.json` | Alert and incident state. A relative path is relative to the project directory. Not read or written by one-off or dry runs. |
 | `STATE_SAVE_INTERVAL_MS` | `0` | How often that file is rewritten; `0` saves after every check and after each restart watch. Shutdown always saves. |
 
@@ -298,7 +299,8 @@ Timestamps are ISO 8601 in UTC; `memory` is in MB. `cpu` and `memory` are
 [Known limitations](#known-limitations)); they are never reported as `0` in
 that case.
 
-By default the endpoint binds to `127.0.0.1`. If you set `HOST=0.0.0.0`, also
+By default the endpoint binds to `127.0.0.1` and, without a token, answers only
+requests addressed to a loopback name or one in `STATUS_ALLOWED_HOSTS`. If you set `HOST=0.0.0.0`, also
 set `STATUS_TOKEN`; otherwise `/status`, `/alerts` and `/metrics` answer 401. `/healthz` needs no token,
 but lists the apps under a restart watch (`watchingRestarts`) only to clients
 that may read `/status`. One-off runs (`--once`, `npm run dry-run`) neither
@@ -309,6 +311,16 @@ scheduled `--dry-run` serves the endpoint but writes neither file.
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit=5
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
+
+## Upgrading from 3.5.1
+
+- **Without `STATUS_TOKEN`, `/status`, `/alerts` and `/metrics` answer 403 to
+  requests for another host name** than `localhost`, `127.0.0.1` or `[::1]`. This
+  keeps web pages from reading them through DNS rebinding. If you use a reverse
+  proxy that passes on its own `Host`, or scrape `host.docker.internal`, set
+  `STATUS_TOKEN` or list that name in `STATUS_ALLOWED_HOSTS`.
+- A startup warning says when `MEMORY_GROWTH_PERCENT` cannot work because
+  `MAX_HISTORY` and `CRON_SCHEDULE` never cover the window.
 
 ## Upgrading from 3.5.0
 

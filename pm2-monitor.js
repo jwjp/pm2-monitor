@@ -140,8 +140,8 @@ async function main() {
 }
 
 function startServer(config, history, { getState, getAlerts }) {
-  const { host, port, token } = config.web;
-  const server = createStatusServer({ host, token, history, getState, getAlerts });
+  const { host, port, token, allowedHosts } = config.web;
+  const server = createStatusServer({ host, token, allowedHosts, history, getState, getAlerts });
 
   server.on('error', (error) => {
     console.error(`[Error] Status server failed: ${error.message}`);

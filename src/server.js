@@ -23,7 +23,7 @@ const DASHBOARD_HEADERS = {
  *   GET /status/latest       the most recent snapshot, or null
  *   GET /status/trends[?limit=N]  CPU and memory series of the last N snapshots
  */
-export function createStatusServer({ host, token, history, getState, getAlerts = () => NO_ALERTS, logger = console }) {
+export function createStatusServer({ host, token, allowedHosts = [], history, getState, getAlerts = () => NO_ALERTS, logger = console }) {
   const server = http.createServer((req, res) => {
     try {
       route(req, res);
@@ -59,6 +59,10 @@ export function createStatusServer({ host, token, history, getState, getAlerts =
       sendJson(res, 200, { ok: true, ...state, deliveryOk, ...(isAuthorized(req) ? { watchingRestarts } : {}) });
       return;
     }
+    if (!token && isLoopbackHost(host) && !isAllowedHost(req.headers.host)) {
+      sendJson(res, 403, { error: 'Host not allowed. Set STATUS_TOKEN, or add this host name to STATUS_ALLOWED_HOSTS.' });
+      return;
+    }
     if (!isAuthorized(req)) {
       res.setHeader('WWW-Authenticate', 'Bearer');
       sendJson(res, 401, { error: 'Unauthorized' });
@@ -91,10 +95,23 @@ export function createStatusServer({ host, token, history, getState, getAlerts =
 
   function isAuthorized(req) {
     // Without a token, history is served only on a loopback bind address.
-    if (!token) return isLoopbackHost(host);
+    if (!token) return isLoopbackHost(host) && isAllowedHost(req.headers.host);
     // Hashing gives both sides the same length, which timingSafeEqual requires.
     const sha256 = (value) => createHash('sha256').update(value).digest();
     return timingSafeEqual(sha256(req.headers.authorization || ''), sha256(`Bearer ${token}`));
+  }
+
+  // Any web page can point its own domain at 127.0.0.1 (DNS rebinding) and then
+  // read a loopback server from the visitor's browser. The Host header still
+  // names that domain. Browsers always send it; clients without one are not affected.
+  function isAllowedHost(header) {
+    if (header === undefined) return true;
+    try {
+      const name = new URL(`http://${header}`).hostname.replace(/^\[|\]$/g, '');
+      return isLoopbackHost(name) || allowedHosts.includes(name);
+    } catch {
+      return false;
+    }
   }
 
   return server;

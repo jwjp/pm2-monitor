@@ -297,6 +297,8 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
           return;
         }
 
+        if (!statusRes.ok) throw new Error((await statusRes.json()).error);
+
         const snapshot = await statusRes.json();
         const health = await healthRes.json();
 
@@ -306,7 +308,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         updateTable(snapshot ? snapshot.processes : [], await trendsRes.json());
         document.getElementById('last-updated').textContent = 'Last successful check: ' + formatWhen(health.lastCycleAt) + (health.nextCheckAt ? ' · next: ' + formatWhen(health.nextCheckAt) : '');
       } catch (err) {
-        setBadge('Monitor unreachable', 'bad');
+        setBadge('No data', 'bad');
         document.getElementById('last-updated').textContent = 'Fetch failed: ' + err.message;
       }
     }

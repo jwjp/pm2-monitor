@@ -70,3 +70,22 @@ export function detectMemoryGrowth(proc, snapshots, { percent, windowMs, now }) 
   }
   return { trend: steps.at(-1) <= 0 ? 'steady' : null };
 }
+
+/**
+ * Whether `detectMemoryGrowth` can ever have a reading in every part of its
+ * window. `runs` are upcoming check times in ms, oldest first. At each check
+ * the history holds the `maxHistory` checks before it.
+ */
+export function canDetectGrowth(runs, { maxHistory, windowMs }) {
+  const step = windowMs / GROWTH_BUCKETS;
+  // First run in or after each bucket. The last bucket always holds the check itself.
+  const first = Array(GROWTH_BUCKETS - 1).fill(0);
+  return runs.some((now, i) => {
+    const start = now - windowMs;
+    if (runs[0] > start + step) return false;
+    return first.every((_, bucket) => {
+      while (runs[first[bucket]] < start + bucket * step) first[bucket] += 1;
+      return runs[Math.max(first[bucket], i - maxHistory)] < start + (bucket + 1) * step;
+    });
+  });
+}

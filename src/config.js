@@ -217,11 +217,41 @@ export function loadConfig(env = process.env, argv = []) {
   const runOnce = flags.has('--once') || boolean('RUN_ONCE', false);
   const dryRun = flags.has('--dry-run') || boolean('DRY_RUN', false);
 
+  // Keep credentials and private probe URLs out of configuration errors.
+  function targets(name, peer = false) {
+    const result = new Map();
+    try {
+      const raw = JSON.parse(string(name, '{}'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length > 32) throw new Error();
+      for (const [label, value] of Object.entries(raw)) {
+        const address = peer ? value?.url : value;
+        if (!label.trim() || label !== label.trim() || typeof address !== 'string') throw new Error();
+        const url = new URL(address);
+        if (!isHttpUrl(address) || url.username || url.password || url.hash) throw new Error();
+        if (peer && (url.pathname !== '/' || url.search || Object.keys(value).some((k) => !['url', 'token'].includes(k)) ||
+          (value.token !== undefined && (typeof value.token !== 'string' || !/^[!-~]+$/.test(value.token))))) throw new Error();
+        result.set(label, value);
+      }
+    } catch {
+      errors.push(name + ' must be a JSON object of up to 32 named ' +
+        (peer ? 'servers with url (origin) and optional token.' : 'HTTP(S) URLs without credentials or fragments.'));
+    }
+    return result;
+  }
+
   const config = {
     pm2Bin: string('PM2_BIN', process.platform === 'win32' ? 'pm2.cmd' : 'pm2'),
     schedule: string('CRON_SCHEDULE', '*/1 8-19 * * 1-5'),
     timezone: string('CRON_TIMEZONE', 'Asia/Seoul'),
     excludedApps: list('EXCLUDED_APPS', ['pm2-monitor', 'pm2-logrotate']),
+    requiredApps: [...new Set(list('REQUIRED_APPS', []))],
+    httpChecks: targets('HTTP_CHECKS'),
+    httpTimeoutMs: number('HTTP_CHECK_TIMEOUT_MS', 5000, { min: 100, max: 60000, integer: true }),
+    diskPaths: [...new Set(list('DISK_PATHS', []))],
+    diskFreePercent: number('DISK_MIN_FREE_PERCENT', 10, { min: 1, max: 95 }),
+    anomalySigma: number('ANOMALY_SIGMA', 0, { min: 0, max: 20 }),
+    reports: [...new Set(list('REPORTS', []))],
+    peers: targets('MONITOR_PEERS', true),
     // Statuses that are not reported, e.g. `stopped` for apps stopped on purpose.
     ignoreStatuses: ignoreStatuses(),
     // Only used on Windows: read CPU/memory from the OS when PM2 reports 0.
@@ -288,6 +318,12 @@ export function loadConfig(env = process.env, argv = []) {
   };
 
   applyRoutes(config.channels);
+  if (config.reports.some((period) => !['daily', 'weekly'].includes(period))) errors.push('REPORTS accepts daily,weekly.');
+  if ([...config.requiredApps, ...config.httpChecks.keys()].some((app) => config.excludedApps.includes(app))) {
+    errors.push('REQUIRED_APPS and HTTP_CHECKS must not target EXCLUDED_APPS.');
+  }
+  if (config.anomalySigma && config.web.maxHistory < 20) errors.push('ANOMALY_SIGMA needs MAX_HISTORY >= 20.');
+  if (config.peers.size && !config.web.enabled) warnings.push('MONITOR_PEERS needs the status server.');
   if (config.memoryGrowth.percent > 0 && !config.web.enabled) {
     errors.push('MEMORY_GROWTH_PERCENT needs the status history. Set WEB_ENABLED=true.');
   }

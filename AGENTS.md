@@ -47,6 +47,9 @@ src/heartbeat.js   createHeartbeat({ url, timeoutMs }).ping() -> Promise<boolean
 src/monitor.js     createMonitor({...}): restart detection, restart watches,
                    status/resource conditions, incidents; the core logic
 src/alerts.js      AlertTracker: per-condition state (fire / repeat / resolve)
+src/checks.js      required app, HTTP and disk results plus robust anomaly limits
+src/probes.js      injected HTTP and disk readers, cached peer summaries
+src/reports.js     calendar aggregation and bounded pending reports
 src/notifier.js    createNotifier({ channels }).send(alert) -> Promise<boolean>; routing,
                    per-channel retry queue, Slack, Discord and generic payloads
 src/hours.js       parseBusinessHours, isWithinHours; pure
@@ -204,6 +207,15 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     true, so the condition counts as reported. They are saved as `held` until
     the summary was delivered. One-off runs ignore business hours, because no
     later check could send the summary.
+
+21. Required, HTTP and disk conditions use `target::<type>::<name or path>`.
+    Keep them across instance pruning, skip HTTP on offline apps and never
+    include URLs or peer credentials in alerts or state. A required name
+    replaces App Removed. Anomaly limits stay fixed during a breach.
+22. Persist optional calendar buckets, pending reports, anomaly baselines and
+    the last 200 notification outcomes in version 1. Timeline entries omit
+    bodies. Protect /operations, /fleet and /overview like /status. Peers
+    request only /overview so a circular configuration cannot recurse.
 
 ## Platform gotchas
 

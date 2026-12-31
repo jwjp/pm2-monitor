@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { deliver, localize, redact } from './delivery.js';
 
 const LEVELS = {
   good: { color: 'good', discordColor: 0x2eb886, icon: ':white_check_mark:' },
@@ -28,19 +29,23 @@ export function createNotifier({
   timezone,
   logger = console,
   post = axios.post,
+  language = 'en',
+  archive,
 }) {
   const channels = new Map();
   for (const target of targets) addChannel(target);
 
   return {
     // `apps` is null for alerts about the monitor itself, which every app filter lets through.
-    async send({ app, title, message, level = 'danger', severity = level === 'warning' ? 'warning' : 'danger', apps = [app], now = new Date() }) {
+    async send({ app, title, message, level = 'danger', severity = level === 'warning' ? 'warning' : 'danger', apps = [app], now = new Date(), only }) {
+      message = redact(message);
       const prefix = dryRun ? '[Notify:dry-run]' : '[Notify]';
       logger.log(`${prefix} ${level.toUpperCase()} [${app}] ${title}: ${message.replace(/\n/g, ' | ')}`);
       if (dryRun || channels.size === 0) return true;
 
       const alert = { app, title, message, level, severity, apps, at: now.getTime() };
-      const matching = [...channels.values()].filter(({ route }) => matchesRoute(route, alert));
+      const matching = only ? [channels.get(only)].filter(Boolean) : [...channels.values()].filter(({ route, escalationOnly }) => !escalationOnly && matchesRoute(route, alert));
+      if (only && !matching.length) return false;
       if (matching.length === 0) {
         logger.warn(`[Notify] No channel in ALERT_ROUTES matches "${title}" for ${app}.`);
         return true;
@@ -80,7 +85,8 @@ export function createNotifier({
     },
   };
 
-  function addChannel({ name, type, url, timeoutMs: timeout = 10 * 1000, route = null }) {
+  function addChannel(target) {
+    const { name, type, url, timeoutMs: timeout = 10 * 1000, route = null } = target;
     const buildPayload = PAYLOADS[type];
     const pending = [];
     const stats = { sent: 0, failed: 0, consecutiveFailures: 0 };
@@ -95,17 +101,18 @@ export function createNotifier({
 
     async function attempt(alert) {
       try {
-        await post(url, buildPayload({ ...alert, now: new Date(alert.at), timezone }), {
-          timeout,
-          validateStatus: (status) => status >= 200 && status < 300,
-        });
+        const options = { timeout, maxRedirects: 0, validateStatus: (status) => status >= 200 && status < 300 };
+        const translated = localize({ ...alert, message: redact(alert.message) }, language);
+        if (buildPayload) await post(url, buildPayload({ ...translated, now: new Date(alert.at), timezone }), options);
+        else await deliver(target, translated, post, options);
         stats.sent += 1;
         stats.consecutiveFailures = 0;
         return 'sent';
       } catch (error) {
         stats.failed += 1;
         stats.consecutiveFailures += 1;
-        logger.error(`[Error] Failed to send ${name} notification "${alert.title}" for ${alert.app}: ${error.message}`);
+        logger.error(`[Error] Failed to send ${name} notification "${alert.title}" for ${alert.app} (${error.response?.status ?? 'transport error'}).`);
+        await archive?.(name, alert).catch(() => logger.error('[Error] Cannot archive failed notification.'));
         return REJECTED_STATUSES.includes(error.response?.status) ? 'rejected' : 'failed';
       }
     }
@@ -119,6 +126,7 @@ export function createNotifier({
     }
 
     channels.set(name, {
+      escalationOnly: target.escalationOnly,
       route,
       pending,
       stats,

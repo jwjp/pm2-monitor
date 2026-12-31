@@ -1,4 +1,4 @@
-import fs from 'node:fs/promises';
+import { readSaved } from './storage.js';
 import { createJsonSaver } from './json-file.js';
 
 /**
@@ -6,29 +6,23 @@ import { createJsonSaver } from './json-file.js';
  * file so history survives restarts. Without a `file` the history is kept in
  * memory only.
  */
-export function createHistory({ file, maxEntries, saveIntervalMs = 0, now = () => Date.now(), logger = console }) {
+export function createHistory({ file, maxEntries, archive, saveIntervalMs = 0, now = () => Date.now(), logger = console }) {
   let entries = [];
   const saver = file ? createJsonSaver({ file, getData: () => entries, saveIntervalMs, now, logger }) : null;
 
   return {
     async load() {
-      if (!file) return;
-      try {
-        const parsed = JSON.parse(await fs.readFile(file, 'utf-8'));
-        if (Array.isArray(parsed)) {
-          // The checks and the dashboard read `processes`; one damaged entry must not fail them.
-          entries = parsed.filter((entry) => Array.isArray(entry?.processes)).slice(0, maxEntries);
-        } else {
-          logger.warn(`[Warn] ${file} does not contain a JSON array. Starting a new history.`);
-        }
-      } catch (error) {
-        if (error.code !== 'ENOENT') {
-          logger.warn(`[Warn] Could not read ${file}: ${error.message}. Starting a new history.`);
-        }
+      if (archive) {
+        entries = archive.list(maxEntries);
+        return;
       }
+      if (!file) return;
+      const parsed = await readSaved(file, Array.isArray, logger);
+      if (parsed) entries = parsed.filter(entry => Array.isArray(entry?.processes)).slice(0, maxEntries);
     },
 
     add(snapshot) {
+      try { archive?.migrate([snapshot]); } catch (error) { logger.error('[Error] SQLite history: ' + error.message); }
       entries.unshift(snapshot);
       if (entries.length > maxEntries) entries.length = maxEntries;
       saver?.markDirty();

@@ -147,7 +147,7 @@ test('fleet summaries authenticate peers, isolate failures and expose no peer cr
   }
   const response = await fetch(hub + '/fleet', { headers: { Authorization: 'Bearer central' } });
   assert.deepEqual(await response.json(), [
-    { name: 'east', ready: true, online: 1, total: 1, problems: 0, lastCycleAt: null },
+    { name: 'east', ready: true, online: 1, total: 1, problems: 0, lastCycleAt: null, cpu: 1, memory: 50 },
     { name: 'west', ready: null },
   ]);
   assert.equal(getFleet(), getFleet());

@@ -1,5 +1,11 @@
 # PM2 Monitor
 
+[한국어](README.ko.md) · [Operations guide](PLATFORM.md) · [API](openapi.json) · [Releases](https://github.com/jwjp/pm2-monitor/releases)
+
+Try `npm run demo` after installation. Open `http://127.0.0.1:3031/console`
+for live analytics and `/public` for the synthetic service status page.
+Demo mode uses generated processes and never contacts PM2 or sends alerts.
+
 A small Node.js monitor for PM2-managed services. It checks process status,
 restart counts, CPU and memory, sends Slack, Discord or webhook alerts when something needs
 attention, and sends a follow-up when the problem clears.
@@ -100,6 +106,11 @@ The script also accepts `--once` and `--dry-run` directly:
 | CPU Anomaly / CPU Anomaly Cleared | CPU exceeded its recent baseline or recovered. |
 | Memory Anomaly / Memory Anomaly Cleared | Memory exceeded its recent baseline or recovered. |
 | Daily Operations Report / Weekly Operations Report | Summary of completed calendar periods with observations. |
+| Infrastructure Alert / Infrastructure Recovered | Host, monitor, boot, TCP, TLS, disk forecast or log check changed state. |
+| Automatic Recovery Paused / Automatic Recovery Failed | Restart budget reached or a reserved attempt could not complete. |
+| Escalation / Escalation Resolved | Unacknowledged incident crossed a configured delay or recovered. |
+| Deployment Regression | A ten-sample mean rose more than 50% following a version change. |
+| Notification Test | Operator requested a channel test. |
 | High CPU / Memory Usage → Back to Normal | Above the threshold for `RESOURCE_ALERT_SAMPLES` checks in a row. |
 | Memory Keeps Growing → Memory Growth Stopped | Opt-in, see [Memory growth](#memory-growth). |
 | Off-Hours Summary | What was held back outside `BUSINESS_HOURS`. |
@@ -299,6 +310,9 @@ MONITOR_PEERS='{"east":{"url":"https://east.example.org","token":"replace-me"}}'
 | `MAX_HISTORY` | `1440` | Number of snapshots to keep. |
 | `STATUS_SAVE_INTERVAL_MS` | `300000` (5 min) | How often the history file is rewritten; `0` saves after every check. Unsaved snapshots are written on shutdown. |
 | `STATUS_TOKEN` | empty | Bearer token for `/status`. Required when `HOST` is not a loopback address. |
+| `ADMIN_TOKEN` | empty | Separate bearer for acknowledgments and reads. Requires a distinct STATUS_TOKEN and at least 16 characters. |
+| `PLATFORM` | `{}` | JSON options for the [operations features](PLATFORM.md). |
+| `PM2_MONITOR_DIR` | script directory | Set in the process environment before startup to override the configuration and data directory. The installed CLI defaults to the current directory. |
 | `REQUIRED_APPS` | empty | Comma-separated PM2 names that must be present, even at startup. |
 | `HTTP_CHECKS` | `{}` | JSON map of PM2 names to HTTP(S) URLs, up to 32. |
 | `HTTP_CHECK_TIMEOUT_MS` | `5000` | Per-request timeout in milliseconds, 100–60000. |
@@ -394,6 +408,16 @@ scheduled `--dry-run` serves the endpoint but writes neither file.
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit=5
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
+
+## Upgrading from 3.6.0
+
+Run `npm ci`. Each scheduled monitor now requires exclusive access to its
+state path. JSON writes maintain a .bak copy, and a sibling .incidents file
+holds recent observations. Protect that directory and allow extra disk space.
+The HTTP server defaults to 600 requests per IP per minute. Outbound alert
+URLs must be final destinations because redirects are disabled. Logs and
+messages undergo best-effort redaction. Optional SQLite requires a Node
+build with node:sqlite available (tested on Node 24). See [PLATFORM.md](PLATFORM.md).
 
 ## Upgrading from 3.5.1
 

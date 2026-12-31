@@ -40,12 +40,13 @@ export async function inspectTargets(config, processes, { checkHttp, readDisk, s
     const free = await readDisk(path);
     const ok = free !== null && free >= config.diskFreePercent;
     const detail = path + (free === null ? ' unavailable' : ' ' + free + '% free (minimum ' + config.diskFreePercent + '%)');
-    return { app: 'pm2-monitor', type: 'disk', path, ok, detail };
+    return { app: 'pm2-monitor', type: 'disk', path, ok, detail, free };
   });
   return results.concat(await Promise.all([...http, ...disks]));
 }
 
 export const titles = {
+  infra: ['Infrastructure Alert', 'Infrastructure Recovered'],
   required: ['Required App Missing', 'Required App Present'],
   http: ['HTTP Check Failed', 'HTTP Check Recovered'],
   disk: ['Disk Space Alert', 'Disk Space Recovered'],

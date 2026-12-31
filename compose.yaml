@@ -1,0 +1,14 @@
+services:
+  monitor:
+    image: jwjp/pm2-monitor:4.3.0
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:3031:3031"
+    environment:
+      STATUS_TOKEN: ${STATUS_TOKEN:?Set a private STATUS_TOKEN before starting Compose}
+    volumes:
+      - monitor-data:/data
+    command: ["demo"]
+volumes:
+  monitor-data:

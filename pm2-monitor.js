@@ -29,15 +29,26 @@ import { createHeartbeat } from './src/heartbeat.js';
 import { readLogTail } from './src/logs.js';
 import { checkHttp, readDisk, createFleetReader } from './src/probes.js';
 import { MUTE_COMMANDS, createMuteStore, runMuteCommand } from './src/mutes.js';
+import { cli, demoList } from './src/cli.js';
+import { createPlatform } from './src/platform.js';
+import { lockMonitor, openArchive } from './src/storage.js';
 
 // Load .env next to this script, so it works whatever the working directory is.
 // Relative paths in settings (STATUS_LOG_FILE) are resolved the same way.
-const projectDir = path.dirname(fileURLToPath(import.meta.url));
+const originalEnv = { ...process.env };
+const projectDir = path.resolve(process.env.PM2_MONITOR_DIR || path.dirname(fileURLToPath(import.meta.url)));
 dotenv.config({ path: path.join(projectDir, '.env'), quiet: true });
 
 async function main() {
   const args = process.argv.slice(2);
-  const { config, errors, warnings } = loadConfig(process.env, args);
+  const demo = args[0] === 'demo';
+  const { config, errors, warnings } = loadConfig(demo ? {
+    DRY_RUN: 'true', PORT: process.env.PORT || '3031', CRON_SCHEDULE: '*/5 * * * * *',
+    HOST: originalEnv.HOST || '127.0.0.1', STATUS_TOKEN: originalEnv.STATUS_TOKEN,
+    PLATFORM: '{"public":{"gateway":"API","billing":"Payments"}}', REPORTS: 'daily,weekly',
+  } : process.env, args);
+  if (await cli(args, config, errors, projectDir)) return;
+  if (args[0] && !demo && !args[0].startsWith('-') && !MUTE_COMMANDS.includes(args[0])) throw new Error('Unknown command');
 
   // Before the configuration check: muting needs no webhook, only the file.
   const muteStore = createMuteStore({ file: path.resolve(projectDir, config.muteFile) });
@@ -60,8 +71,11 @@ async function main() {
   // or state file would race with a monitor already running under PM2. A dry run
   // delivers nothing, so saving its alerts as sent would silence the real ones.
   const persist = !config.runOnce && !config.dryRun;
-  const history = (config.web.enabled || config.anomalySigma) && !config.runOnce
-    ? createHistory({ file: persist && config.web.enabled ? path.resolve(projectDir, config.web.historyFile) : null, maxEntries: config.web.maxHistory, saveIntervalMs: config.web.saveIntervalMs })
+  if (persist) process.once('exit', await lockMonitor(path.resolve(projectDir, config.state.file) + '.lock'));
+  const archive = persist && config.platform.sqlite
+    ? await openArchive(path.resolve(projectDir, config.platform.sqlite), config.platform.retentionDays) : null;
+  const history = (config.web.enabled || config.anomalySigma || archive) && !config.runOnce
+    ? createHistory({ archive, file: !archive && persist && config.web.enabled ? path.resolve(projectDir, config.web.historyFile) : null, maxEntries: config.web.maxHistory, saveIntervalMs: config.web.saveIntervalMs })
     : null;
   await history?.load();
   const monitorState = persist
@@ -70,14 +84,18 @@ async function main() {
 
   const usageReader = process.platform === 'win32' && config.windowsUsageFallback ? createWindowsUsageReader() : null;
 
+  const platform = await createPlatform({ config, dir: projectDir, persist, originalEnv, send: alert => monitor.notify(alert) });
   const monitor = createMonitor({
+    platform,
     config,
     checkHttp,
     readDisk,
-    listProcesses: shareInFlight(() => listPm2Processes(config, { usageReader })),
-    mutes: muteStore,
+    listProcesses: demo ? async () => demoList() : shareInFlight(() => listPm2Processes(config, { usageReader })),
+    mutes: demo ? null : muteStore,
     notifier: createNotifier({
       channels: config.channels,
+      language: config.platform.language,
+      archive: archive?.archive,
       dryRun: config.dryRun,
       timezone: config.timezone,
     }),
@@ -99,7 +117,10 @@ async function main() {
 
   let task = null;
   const getState = () => ({ ...monitor.getState(), nextCheckAt: task?.getNextRun()?.toISOString() ?? null });
-  const server = config.web.enabled ? startServer(config, history, { getState, getAlerts: monitor.getAlerts, getOperations: monitor.getOperations }) : null;
+  const server = config.web.enabled ? startServer(config, history, {
+    getState, getAlerts: monitor.getAlerts, getOperations: () => ({ ...monitor.getOperations(), ...platform.view() }),
+    platform, archive,
+  }) : null;
 
   // Before the first check, so a stop during it also ends cleanly. PM2's
   // 'shutdown' message would otherwise be lost, and PM2 would wait for kill_timeout.
@@ -122,6 +143,7 @@ async function main() {
       server.closeAllConnections();
     });
     await history?.flush({ force: true });
+    archive?.close();
     process.exit(0);
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
@@ -136,17 +158,19 @@ async function main() {
   // open alerts and reports restarts that happened while this process was down.
   await monitor.runCycle();
   if (shuttingDown) return;
-  const runScheduled = () => monitor.runCycle().catch((error) => console.error(`[Error] Check failed: ${error.stack || error.message}`));
+  const runScheduled = () => monitor.runCycle().then(() => server?.emit('snapshot')).catch((error) => console.error(`[Error] Check failed: ${error.stack || error.message}`));
   task = cron.schedule(config.schedule, runScheduled, { timezone: config.timezone, name: 'pm2-monitor' });
   const next = task.getNextRun();
   console.log(`[Info] Next scheduled check: ${next ? next.toISOString() : 'none'}`);
 }
 
-function startServer(config, history, { getState, getAlerts, getOperations }) {
+function startServer(config, history, { getState, getAlerts, getOperations, platform, archive }) {
   const { host, port, token, allowedHosts } = config.web;
   const server = createStatusServer({
     host, token, allowedHosts, staleAfterMs: config.web.staleAfterMs, history, getState, getAlerts,
     getOperations, getFleet: createFleetReader(config.peers),
+    admin: config.web.admin, rate: config.platform.rate, archive, acknowledge: platform.acknowledge,
+    publicStatus: Object.keys(config.platform.public ?? {}).length ? platform.publicStatus : null,
   });
 
   server.on('error', (error) => {

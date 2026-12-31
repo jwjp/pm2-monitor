@@ -6,6 +6,8 @@ import { formatTime } from './notifier.js';
 import { detectMemoryGrowth } from './trends.js';
 import { anomalyLimits, inspectTargets, titles } from './checks.js';
 import { createReports } from './reports.js';
+import { scheduled } from './incidents.js';
+import { redact } from './delivery.js';
 
 const MONITOR_KEY = 'monitor::pm2';
 // Slack cuts a section at 3000 characters; the log excerpt must leave room for the message.
@@ -22,6 +24,7 @@ export function createMonitor({
   listProcesses,
   checkHttp,
   readDisk,
+  platform,
   notifier,
   history = null,
   heartbeat = null,
@@ -76,7 +79,10 @@ export function createMonitor({
    * `severity` is that of the problem, also for the message that it is over
    * (`level` good). It decides about routes and off-hours delivery.
    */
-  async function notify({ app, title, message, level, severity = level === 'warning' ? 'warning' : 'danger', apps = [app] }) {
+  async function notify({ app, title, message, level, severity = level === 'warning' ? 'warning' : 'danger', apps = [app], only }) {
+    message = redact(message);
+    const guide = config.platform.runbooks?.[app];
+    if (typeof guide === 'string') message += '\nRunbook: ' + guide;
     if (severity === 'warning' && isOffHours()) {
       const key = `${app}::${title}`;
       const entry = held.get(key) ?? { app, apps, title, count: 0, firstAt: now() };
@@ -85,7 +91,7 @@ export function createMonitor({
       recordEvent(app, title, level, 'held');
       return true; // It is in the summary, so it must not be raised again.
     }
-    const sent = await notifier.send({ app, title, message, level, severity, apps, now: new Date(now()) });
+    const sent = await notifier.send({ app, title, message, level, severity, apps, now: new Date(now()), ...(only ? { only } : {}) });
     delivery[sent ? 'sent' : 'failed'] = true;
     recordEvent(app, title, level, sent ? 'accepted' : 'failed');
     return sent;
@@ -117,7 +123,8 @@ export function createMonitor({
     if (mutes) muted = await mutes.load();
   }
 
-  const isMuted = (app) => Math.max(muted.get(app) ?? 0, muted.get(ALL_APPS) ?? 0) > now();
+  const isMuted = (app) => Math.max(muted.get(app) ?? 0, muted.get(ALL_APPS) ?? 0) > now() ||
+    scheduled(config.platform, app, now(), config.timezone);
 
   /**
    * Sends the alerts collected during one step of a check. A crashed host or
@@ -274,6 +281,7 @@ export function createMonitor({
     const startedAt = now();
     try {
       await restoreState();
+      await platform?.reload();
       await refreshMutes();
       await notifier.flushPending?.();
       await sendOffHoursSummary();
@@ -692,17 +700,34 @@ export function createMonitor({
     const limitFor = config.anomalySigma && history ? anomalyLimits(history, config.anomalySigma) : null;
     const skip = (app) => watches.has(app) || isMuted(app);
     checks = await inspectTargets(config, processes, { checkHttp, readDisk, skip });
+    if (platform) {
+      try {
+        const { results, sample } = await platform.collect(checks);
+        checks.push(...results);
+        await platform.observe(processes, checks, sample, isMuted, skip);
+      } catch (error) {
+        logger.error('[Error] Additional checks failed: ' + error.message);
+      }
+    }
+    const failed = new Set(checks.filter(c => c.ok === false).map(c => c.app));
+    for (const p of processes) if (!isHealthy(p)) failed.add(p.name);
+    const affected = new Map();
+    for (const [child, parent] of Object.entries(config.platform.dependencies ?? {})) {
+      if (!failed.has(parent) || !failed.has(child) || skip(parent) || skip(child)) continue;
+      affected.set(parent, [...(affected.get(parent) ?? []), child]);
+    }
     targetKeys.clear();
     for (const { app, type, path, ok, detail } of checks) {
       const key = 'target::' + type + '::' + (path ?? app);
       targetKeys.set(key, { app, pm_id: null, type });
       if (ok === null || skip(app)) continue;
-      const severity = type === 'disk' ? 'warning' : 'danger';
+      const severity = type === 'disk' || type === 'infra' ? 'warning' : 'danger';
+      if (type === 'http' && !ok && affected.get(config.platform.dependencies?.[app])?.includes(app)) continue;
       handleCondition(batch, key, !ok, '', (action, since) => ({
-        app, ...(type === 'disk' ? { apps: null } : {}),
+        app, ...(severity === 'warning' ? { apps: null } : {}),
         title: titles[type][action === 'resolve' ? 1 : 0],
         level: action === 'resolve' ? 'good' : severity, severity,
-        message: detail + ongoing(action, since),
+        message: detail + ongoing(action, since) + (affected.has(app) ? ' · affected: ' + affected.get(app).join(', ') : ''),
       }));
     }
 
@@ -724,7 +749,8 @@ export function createMonitor({
         if (action === 'resolve') {
           return { app: name, title: 'Process Status Cleared', message: `Instance \`${id}\` is now \`${status}\`, which IGNORE_STATUSES excludes from alerts.`, level: 'good' };
         }
-        return { app: name, title: action === 'repeat' ? 'Process Still Down' : 'Process Status Alert', message: `Instance \`${id}\` has status \`${status}\`${ongoing(action, since)}.`, level: 'danger' };
+        const related = affected.has(name) ? ' Affected: ' + affected.get(name).join(', ') : '';
+        return { app: name, title: action === 'repeat' ? 'Process Still Down' : 'Process Status Alert', message: `Instance \`${id}\` has status \`${status}\`${ongoing(action, since)}.` + related, level: 'danger' };
       });
 
       if (!isOnline) continue;
@@ -819,6 +845,7 @@ export function createMonitor({
 
   return {
     runCycle,
+    notify,
     getOperations: () => ({ checks, timeline, reports: reports.save() }),
     getState: () => ({
       lastCycleAt: lastCycleAt === null ? null : new Date(lastCycleAt).toISOString(),

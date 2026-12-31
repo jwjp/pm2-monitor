@@ -1,4 +1,5 @@
 import cron from 'node-cron';
+import { parseOptions } from './options.js';
 import { parseBusinessHours } from './hours.js';
 import { canDetectGrowth } from './trends.js';
 
@@ -240,6 +241,7 @@ export function loadConfig(env = process.env, argv = []) {
   }
 
   const config = {
+    platform: parseOptions(string('PLATFORM', '{}'), errors),
     pm2Bin: string('PM2_BIN', process.platform === 'win32' ? 'pm2.cmd' : 'pm2'),
     schedule: string('CRON_SCHEDULE', '*/1 8-19 * * 1-5'),
     timezone: string('CRON_TIMEZONE', 'Asia/Seoul'),
@@ -302,6 +304,7 @@ export function loadConfig(env = process.env, argv = []) {
       host: string('HOST', '127.0.0.1'),
       port: number('PORT', 3031, { min: 0, max: 65535, integer: true }),
       token: read('STATUS_TOKEN'),
+      admin: read('ADMIN_TOKEN'),
       staleAfterMs: number('STATUS_STALE_AFTER_MS', 0, { min: 0, max: Number.MAX_SAFE_INTEGER, integer: true }),
       // Host headers accepted besides loopback names while no token is set.
       allowedHosts: allowedHosts(),
@@ -317,6 +320,21 @@ export function loadConfig(env = process.env, argv = []) {
     },
   };
 
+  const names = new Set(config.channels.map(c => c.name.toLowerCase()));
+  for (const c of config.platform.channels ?? []) {
+    if (names.has(c.name.toLowerCase())) errors.push('Duplicate PLATFORM channel name.');
+    names.add(c.name.toLowerCase());
+    config.channels.push({ ...c, route: null });
+  }
+  if (config.web.admin && (!config.web.token || config.web.admin === config.web.token || config.web.admin.length < 16)) {
+    errors.push('ADMIN_TOKEN needs at least 16 characters and a separate STATUS_TOKEN.');
+  }
+  for (const app of config.platform.repair ?? []) {
+    if (!config.httpChecks.has(app)) errors.push('PLATFORM repair requires an HTTP_CHECKS target.');
+  }
+  for (const stage of config.platform.escalate ?? []) {
+    if (!config.channels.some(c => c.name === stage.channel)) errors.push('Unknown escalation channel.');
+  }
   applyRoutes(config.channels);
   if (config.reports.some((period) => !['daily', 'weekly'].includes(period))) errors.push('REPORTS accepts daily,weekly.');
   if ([...config.requiredApps, ...config.httpChecks.keys()].some((app) => config.excludedApps.includes(app))) {
@@ -332,7 +350,7 @@ export function loadConfig(env = process.env, argv = []) {
       errors.push(`SLACK_WEBHOOK_URL must be ${CHANNEL_TYPES.slack.expected} DISCORD_WEBHOOK_URL or WEBHOOK_URL can be used instead.`);
     }
     for (const { type, variable, url } of config.channels) {
-      if (!CHANNEL_TYPES[type].valid(url)) errors.push(`${variable} must be ${CHANNEL_TYPES[type].expected}`);
+      if (variable && !CHANNEL_TYPES[type].valid(url)) errors.push(`${variable} must be ${CHANNEL_TYPES[type].expected}`);
     }
   }
   if (!cron.validate(config.schedule)) {

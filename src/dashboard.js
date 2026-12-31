@@ -192,6 +192,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
           <option value="1440">Last 1440 checks</option>
         </select>
         <button class="btn" id="btn-refresh">Refresh</button>
+        <a href="/console" class="btn">Analytics · 분석</a>
         <button class="btn" id="btn-token">Set Token</button>
       </div>
     </header>

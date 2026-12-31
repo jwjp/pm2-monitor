@@ -1,4 +1,4 @@
-import fs from 'node:fs/promises';
+import { readSaved } from './storage.js';
 import { createJsonSaver } from './json-file.js';
 
 export const STATE_VERSION = 1;
@@ -13,20 +13,7 @@ export function createMonitorState({ file, saveIntervalMs = 0, now = () => Date.
 
   return {
     async load() {
-      let parsed;
-      try {
-        parsed = JSON.parse(await fs.readFile(file, 'utf-8'));
-      } catch (error) {
-        if (error.code !== 'ENOENT') {
-          logger.warn(`[Warn] Could not read ${file}: ${error.message}. Starting from a baseline.`);
-        }
-        return null;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== STATE_VERSION) {
-        logger.warn(`[Warn] ${file} has an unsupported monitor state version. Starting from a baseline.`);
-        return null;
-      }
-      return parsed;
+      return readSaved(file, data => data?.version === STATE_VERSION, logger);
     },
 
     /**

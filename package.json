@@ -1,10 +1,16 @@
 {
   "name": "pm2-monitor",
-  "version": "3.6.0",
+  "version": "4.3.0",
+  "bin": { "pm2-monitor": "bin.js" },
+  "files": ["bin.js","pm2-monitor.js","src","README.ko.md","platform.example.json","openapi.json","ecosystem.config.cjs","CHANGELOG.md","PLATFORM.md"],
+  "repository": "github:jwjp/pm2-monitor",
   "description": "Monitors PM2 processes and sends Slack and Discord alerts for restarts, status problems and high resource usage.",
   "main": "pm2-monitor.js",
   "type": "module",
   "scripts": {
+    "release:prepare": "node scripts/release.js bump",
+    "release:bundle": "node scripts/release.js bundle",
+    "demo": "node pm2-monitor.js demo",
     "start": "pm2 start ecosystem.config.cjs",
     "stop": "pm2 stop pm2-monitor",
     "restart": "pm2 restart pm2-monitor",
@@ -25,6 +31,8 @@
   "dependencies": {
     "axios": "^1.22.0",
     "dotenv": "^18.0.10",
-    "node-cron": "^4.6.0"
+    "node-cron": "^4.6.0",
+    "nodemailer": "^11.4.1",
+    "systeminformation": "^6.7.1"
   }
 }

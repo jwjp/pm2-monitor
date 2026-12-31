@@ -16,12 +16,13 @@ async function request(url, timeout, token, summary = false) {
 }
 
 export async function checkHttp(url, timeout) {
+  const start = performance.now();
   try {
     const { status, data } = await request(url, timeout);
     data.destroy();
-    return { ok: status >= 200 && status < 300, detail: 'HTTP ' + status };
+    return { ok: status >= 200 && status < 300, detail: 'HTTP ' + status, ms: Math.round(performance.now() - start) };
   } catch {
-    return { ok: false, detail: 'Connection failed or timed out' };
+    return { ok: false, detail: 'Connection failed or timed out', ms: Math.round(performance.now() - start) };
   }
 }
 
@@ -45,7 +46,8 @@ export function createFleetReader(peers) {
       if (status === 200 && typeof ready === 'boolean' &&
           [online, total, problems].every((n) => Number.isSafeInteger(n) && n >= 0) &&
           (lastCycleAt === null || (typeof lastCycleAt === 'string' && Number.isFinite(Date.parse(lastCycleAt))))) {
-        return { name, ready, online, total, problems, lastCycleAt };
+        const usage = Object.fromEntries(['cpu','memory'].filter(k => Number.isFinite(data[k])).map(k => [k,data[k]]));
+        return { name, ready, online, total, problems, lastCycleAt, ...usage };
       }
     } catch {
       // One unavailable peer should never hide the others.

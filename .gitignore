@@ -17,3 +17,9 @@ logs
 *.log
 coverage
 *.tgz
+*.bak
+*.sqlite*
+*.incidents
+*.versions
+*.json.lock
+dist/

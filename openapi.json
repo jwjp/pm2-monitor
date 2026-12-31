@@ -1,0 +1,671 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "PM2 Monitor",
+    "version": "4.3.0",
+    "description": "Private reads allow loopback with a trusted Host when no token is configured. Use bearer headers for remote reads."
+  },
+  "paths": {
+    "/": {
+      "get": {
+        "summary": "Dashboard",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Dashboard",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/dashboard": {
+      "get": {
+        "summary": "Dashboard",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Dashboard",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/console": {
+      "get": {
+        "summary": "Analytics",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Analytics",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/public": {
+      "get": {
+        "summary": "Optional service status",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Optional service status",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/public.json": {
+      "get": {
+        "summary": "Allowlisted service summaries",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Allowlisted service summaries",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "summary": "Liveness",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Liveness",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "summary": "Monitoring readiness",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Monitoring readiness",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          },
+          "503": {
+            "description": "Not ready"
+          }
+        }
+      }
+    },
+    "/alerts": {
+      "get": {
+        "summary": "Active conditions, mutes and delivery counters",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active conditions, mutes and delivery counters",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Prometheus metrics",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/status": {
+      "get": {
+        "summary": "Recent snapshots",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent snapshots",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    },
+    "/status/latest": {
+      "get": {
+        "summary": "Newest snapshot or null",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Newest snapshot or null",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/status/trends": {
+      "get": {
+        "summary": "Process series",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Process series",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    },
+    "/overview": {
+      "get": {
+        "summary": "Totals for a peer monitor",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Totals for a peer monitor",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/operations": {
+      "get": {
+        "summary": "Checks, incidents, notifications, host, releases and audit",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Checks, incidents, notifications, host, releases and audit",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/fleet": {
+      "get": {
+        "summary": "Peer summaries",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Peer summaries",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/aggregate": {
+      "get": {
+        "summary": "SQLite hourly or daily means",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SQLite hourly or daily means",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        },
+        "parameters": [
+          {
+            "name": "interval",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "hour"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "/events": {
+      "get": {
+        "summary": "Snapshot invalidations over SSE",
+        "security": [
+          {
+            "reader": []
+          },
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot invalidations over SSE",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        }
+      }
+    },
+    "/admin/ack": {
+      "post": {
+        "summary": "Assign and acknowledge an open incident",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Assign and acknowledge an open incident",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Token required"
+          },
+          "403": {
+            "description": "Host or role denied"
+          },
+          "404": {
+            "description": "Optional service disabled"
+          },
+          "429": {
+            "description": "Rate exceeded"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "owner"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "owner": {
+                    "type": "string",
+                    "maxLength": 80
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "reader": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "admin": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  }
+}

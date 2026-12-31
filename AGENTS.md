@@ -13,7 +13,8 @@ that leave the process list, can attach the end of an app's error log to
 restart alerts, pings an optional heartbeat URL, and can serve the status
 history as JSON over HTTP.
 
-Runtime dependencies are only `axios`, `dotenv` and `node-cron`. Do not add
+Runtime dependencies include `axios`, `dotenv`, `node-cron`, `nodemailer` for
+SMTP and `systeminformation` for host counters. Do not add
 dependencies without a clear need; tests use Node's built-in `node:test`.
 
 ## Commands
@@ -50,6 +51,14 @@ src/alerts.js      AlertTracker: per-condition state (fire / repeat / resolve)
 src/checks.js      required app, HTTP and disk results plus robust anomaly limits
 src/probes.js      injected HTTP and disk readers, cached peer summaries
 src/reports.js     calendar aggregation and bounded pending reports
+src/options.js     validation for PLATFORM JSON, never print raw options
+src/platform.js    injects platform readers, journal, reload and recovery
+src/host.js        host counters, TLS/TCP, disk forecasts and PM2 restart adapter
+src/incidents.js   incident samples, acknowledgments, escalation and recovery budgets
+src/storage.js     SQLite archive, process lock and JSON recovery
+src/delivery.js    redaction, localization and additional notification adapters
+src/console.js     bilingual analytics and isolated public status view
+src/cli.js         operator commands and offline demo
 src/notifier.js    createNotifier({ channels }).send(alert) -> Promise<boolean>; routing,
                    per-channel retry queue, Slack, Discord and generic payloads
 src/hours.js       parseBusinessHours, isWithinHours; pure
@@ -216,6 +225,14 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     the last 200 notification outcomes in version 1. Timeline entries omit
     bodies. Protect /operations, /fleet and /overview like /status. Peers
     request only /overview so a circular configuration cannot recurse.
+
+23. Recovery is allowlisted and disabled for dry, demo and once. Persist a
+    reservation before rechecking PM2 id and pid. Refuse scaled apps. Exercise
+    real restarts only in isolated containers. Never expose app keys or logs
+    on /public.json. Read-only tokens cannot acknowledge or assign incidents.
+24. Release with npm run release:prepare -- patch (or minor/major), review
+    changes, test, commit with the required trailer, then npm run release:bundle.
+    Only attach the listed artifacts to a release of the tested revision.
 
 ## Platform gotchas
 

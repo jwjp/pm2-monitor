@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 export async function writeJsonFile(file, text) {
   const tmpFile = `${file}.${process.pid}.tmp`;
   try {
-    await fs.writeFile(tmpFile, text);
+    await fs.writeFile(tmpFile, text, { mode: 0o600 });
     await fs.rename(tmpFile, file);
   } catch (error) {
     await fs.rm(tmpFile, { force: true }).catch(() => {});
@@ -40,6 +40,7 @@ export function createJsonSaver({ file, getData, saveIntervalMs = 0, now = () =>
       writing = writing.then(async () => {
         try {
           await writeJsonFile(file, text);
+          await writeJsonFile(file + '.bak', text);
         } catch (error) {
           logger.error(`[Error] Failed to write ${file}: ${error.message}`);
           dirty = true;

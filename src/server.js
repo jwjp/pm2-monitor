@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { isLoopbackHost } from './config.js';
 import { DASHBOARD_HTML } from './dashboard.js';
 import { buildTrends } from './trends.js';
+import { consolePage, publicPage } from './console.js';
 
 const NO_ALERTS = { alerts: [], incidents: [], muted: [], channels: {} };
 // The page is self-contained: inline code only, requests only to this server, no framing.
@@ -28,7 +29,10 @@ const DASHBOARD_HEADERS = {
  *   GET /status/trends[?limit=N]  CPU and memory series of the last N snapshots
  */
 export function createStatusServer({ host, token, allowedHosts = [], history, getState, getAlerts = () => NO_ALERTS, logger = console,
-  getOperations = () => ({}), getFleet = async () => [], staleAfterMs = 0, now = Date.now }) {
+  getOperations = () => ({}), getFleet = async () => [], staleAfterMs = 0, now = Date.now,
+  admin, rate = 600, archive, acknowledge, publicStatus }) {
+  const clients = new Set();
+  const limits = new Map();
   const server = http.createServer(async (req, res) => {
     try {
       await route(req, res);
@@ -39,13 +43,41 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
     }
   });
 
+  server.on('snapshot', () => {
+    for (const client of clients) client.write('data: refresh\n\n');
+  });
+
   async function route(req, res) {
+    const ip = req.socket.remoteAddress;
+    const time = now();
+    const bucket = limits.get(ip);
+    if (!bucket || bucket.until <= time) {
+      if (limits.size >= 4096) limits.delete(limits.keys().next().value);
+      limits.set(ip, { until: time + 60000, count: 1 });
+    } else if (++bucket.count > rate) {
+      res.setHeader('Retry-After', Math.ceil((bucket.until - time) / 1000));
+      return sendJson(res, 429, { error: 'Too many requests' });
+    }
     // A fixed base keeps a malformed Host header from throwing.
     const url = new URL(req.url || '/', 'http://localhost');
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
+    if (path === '/admin/ack') {
+      if (!admin || !acknowledge || !matches(req, admin)) return sendJson(res, 403, { error: 'Admin token required' });
+      if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST required' });
+      let body = '';
+      for await (const part of req.setEncoding('utf8')) {
+        body += part;
+        if (body.length > 2048) return sendJson(res, 413, { error: 'Too large' });
+      }
+      let data;
+      try { data = JSON.parse(body); } catch { return sendJson(res, 400, { error: 'Bad JSON' }); }
+      const ok = typeof data?.owner === 'string' && await acknowledge(data.id, data.owner);
+      return sendJson(res, ok ? 200 : 400, { ok });
+    }
+
     if (!['/', '/dashboard', '/healthz', '/readyz', '/metrics', '/alerts', '/operations', '/overview', '/fleet',
-      '/status', '/status/latest', '/status/trends'].includes(path)) {
+      '/console', '/events', '/aggregate', '/public', '/public.json', '/status', '/status/latest', '/status/trends'].includes(path)) {
       sendJson(res, 404, { error: 'Not Found' });
       return;
     }
@@ -54,6 +86,14 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       sendJson(res, 405, { error: 'Method Not Allowed' });
       return;
     }
+    if (path === '/public' || path === '/public.json') {
+      if (!publicStatus) return sendJson(res, 404, { error: 'Not Found' });
+      if (path === '/public') return send(res, 200, publicPage, 'text/html; charset=utf-8', DASHBOARD_HEADERS);
+      const state = getState();
+      const fresh = state.lastCheckOk && !readiness(state, {}, now(), staleAfterMs).stale;
+      return sendJson(res, 200, publicStatus().map(s => ({ ...s, status: fresh ? s.status : 'unknown' })));
+    }
+    if (path === '/console') return send(res, 200, consolePage, 'text/html; charset=utf-8', DASHBOARD_HEADERS);
     if (path === '/' || path === '/dashboard') {
       send(res, 200, DASHBOARD_HTML, 'text/html; charset=utf-8', DASHBOARD_HEADERS);
       return;
@@ -79,6 +119,22 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
+    if (path === '/events') {
+      if (clients.size >= 64) return sendJson(res, 503, { error: 'Stream limit reached' });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+      if (req.method === 'HEAD') return res.end();
+      clients.add(res);
+      res.write(': connected\n\n');
+      const pulse = setInterval(() => {
+        if (!res.write(': keepalive\n\n')) res.destroy();
+      }, 20000);
+      res.on('close', () => { clearInterval(pulse); clients.delete(res); });
+      return;
+    }
+    if (path === '/aggregate') {
+      if (!archive) return sendJson(res, 404, { error: 'SQLite disabled' });
+      return sendJson(res, 200, archive.aggregate(url.searchParams.get('interval')));
+    }
     if (path === '/operations') {
       sendJson(res, 200, getOperations());
       return;
@@ -92,7 +148,13 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       const { alerts, incidents, channels } = getAlerts();
       const { ready } = readiness(state, channels, now(), staleAfterMs);
       const processes = history.list(1)[0]?.processes ?? [];
+      const totals = {};
+      if (ready) for (const field of ['cpu','memory']) {
+        const readings = processes.map(p => p[field]).filter(Number.isFinite);
+        if (readings.length) totals[field] = Math.round(readings.reduce((a,b) => a + b,0) * 100) / 100;
+      }
       sendJson(res, 200, {
+        ...totals,
         ready, lastCycleAt: state.lastCycleAt, problems: alerts.length + incidents.length,
         total: processes.length, online: processes.filter((p) => p.status === 'online').length,
       });
@@ -126,6 +188,10 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
   function isAuthorized(req) {
     // Without a token, history is served only on a loopback bind address.
     if (!token) return isLoopbackHost(host) && isAllowedHost(req.headers.host);
+    return matches(req, token) || (admin && matches(req, admin));
+  }
+
+  function matches(req, token) {
     // Hashing gives both sides the same length, which timingSafeEqual requires.
     const sha256 = (value) => createHash('sha256').update(value).digest();
     return timingSafeEqual(sha256(req.headers.authorization || ''), sha256(`Bearer ${token}`));

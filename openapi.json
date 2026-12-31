@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "PM2 Monitor",
-    "version": "4.3.0",
+    "version": "5.0.0",
     "description": "Private reads allow loopback with a trusted Host when no token is configured. Use bearer headers for remote reads."
   },
   "paths": {
@@ -654,6 +654,185 @@
           }
         }
       }
+    },
+    "/quality": {
+      "get": {
+        "summary": "Observed availability, UTC error budgets and weekly trends",
+        "security": [
+          {
+            "reader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Not authorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "month",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$"
+            }
+          }
+        ]
+      }
+    },
+    "/workspace": {
+      "get": {
+        "summary": "Service quality and settings page shell",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Not authorized"
+          }
+        }
+      }
+    },
+    "/admin/settings": {
+      "get": {
+        "summary": "Resource settings and audit log",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Not authorized"
+          }
+        }
+      },
+      "post": {
+        "summary": "Validate, save, roll back or test a named channel",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Not authorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "revision",
+                  "actor",
+                  "action"
+                ],
+                "properties": {
+                  "revision": {
+                    "type": "integer"
+                  },
+                  "actor": {
+                    "type": "string"
+                  },
+                  "action": {
+                    "enum": [
+                      "validate",
+                      "save",
+                      "rollback",
+                      "test"
+                    ]
+                  },
+                  "values": {
+                    "type": "object"
+                  },
+                  "id": {
+                    "type": "integer"
+                  },
+                  "channel": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/agent/{name}": {
+      "post": {
+        "summary": "Push an authenticated summary",
+        "security": [
+          {
+            "agent": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Not authorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "at",
+                  "online",
+                  "total",
+                  "ready",
+                  "cpu",
+                  "memory",
+                  "problems",
+                  "incidents"
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -663,6 +842,10 @@
         "scheme": "bearer"
       },
       "admin": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "agent": {
         "type": "http",
         "scheme": "bearer"
       }

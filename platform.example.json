@@ -24,5 +24,9 @@
   "language": "en",
   "rate": 600,
   "reload": false,
-  "retentionDays": 90
+  "retentionDays": 90,
+  "slo": {},
+  "allocationMB": {},
+  "agents": {},
+  "checks": {}
 }

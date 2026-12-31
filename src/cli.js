@@ -16,6 +16,11 @@ export function demoList() {
 
 export async function cli(args, config, errors, dir) {
   const [cmd, app, tag] = args;
+  if(cmd==='mcp'){
+    const {mcp}=await import('./mcp.js');
+    await mcp(config);
+    return true;
+  }
   const o = config.platform;
   const state = path.resolve(dir, config.state.file);
   if (cmd === 'init') {

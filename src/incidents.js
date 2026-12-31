@@ -1,5 +1,6 @@
 import { isWithinHours, parseBusinessHours } from './hours.js';
 import { redact } from './delivery.js';
+import {serviceLevels,insightText} from './service-levels.js';
 
 const day = 86400000;
 const average = (items, key) => {
@@ -21,6 +22,8 @@ export function scheduled(o, app, at, zone) {
 
 export function createIncidents({ config, now, readLog, send, reserve, restart, load, persist, version }) {
   const o = config.platform;
+  const levels=serviceLevels(config);
+  const seenThisRun=new Set();
   let data = { sequence: 0, records: [], attempts: {}, daily: {}, versions: {}, deployments: [], audit: [], active: {} };
   let samples = new Map();
   const zone = config.timezone;
@@ -33,7 +36,7 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
   async function recover(app, processes, record) {
     if (!restart || !o.repair?.includes(app) || !record || record.owner || record.root || processes.length !== 1) return;
     const p = processes[0];
-    if (p.status !== 'online' || record.failures < (o.failures ?? 3)) return;
+    if (p.status !== 'online' || record.failures < (o.failures ?? 3) || !Number.isSafeInteger(p.pm_id) || p.pm_id<0 || !p.pid) return;
     const at = now();
     const recent = (Object.hasOwn(data.attempts, app) ? data.attempts[app] : []).filter(t => t > at - 3600000);
     if (recent.length >= (o.maxRestarts ?? 2)) {
@@ -51,6 +54,7 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
     audit(app, 'Restart reserved for #' + p.pm_id);
     try {
       await reserve(data);
+      if(record.owner||scheduled(o,app,now(),zone))return;
       await restart(p);
       audit(app, 'Restart requested');
     } catch {
@@ -84,6 +88,7 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
       if (saved?.schema === 1) {
         data = { ...data, ...saved };
         samples = new Map(saved.samples);
+        levels.restore(saved.levels);
       }
     },
     async acknowledge(id, owner) {
@@ -94,6 +99,9 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
       await persist(data);
       return true;
     },
+    quality:month=>levels.report(now(),month),
+    insights:(period,start)=>period==='daily'?'':insightText(levels.report(period==='weekly'?Date.parse(start)+7*day:now(),start.slice(0,7)),period==='monthly'),
+    interrupt() { for(const item of data.records)if(!item.end)item.failures=0; },
     view() {
       return { incidents: data.records, deployments: data.deployments, audit: data.audit, host: data.sample?.host };
     },
@@ -114,7 +122,7 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
       data.sample = sample;
       const at = now();
       const date = new Date(at).toISOString().slice(0,10);
-      const names = new Set([...processes.map(p => p.name), ...config.requiredApps, ...Object.keys(o.public ?? {}), ...Object.values(o.dependencies ?? {}),
+      const names = new Set([...processes.map(p => p.name), ...config.requiredApps, ...Object.keys(o.public ?? {}), ...Object.values(o.dependencies ?? {}),...Object.keys(o.slo??{}),
         ...data.records.filter(r => !r.end).map(r => r.app), ...samples.keys()]);
       const failed = new Set();
       for (const app of names) {
@@ -153,6 +161,9 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
           for (const d of Object.keys(bucket).sort().slice(0,-90)) delete bucket[d];
           data.active[key] = { status: maintenance ? 'maintenance' : failed.has(app) ? 'down' : 'online' };
         }
+        row.status=group.map(p=>p.status).join(',')||'missing';
+        row.http=http?.detail??null;
+        if(!skip(app)&&http?.ok!==null)levels.observe(app,row,!failed.has(app),!group.length||group.some(p=>p.status==='errored'));
         if (group.length) samples.set(app, [...rows, row].slice(-10));
         else samples.delete(app);
         if (skip(app)) {
@@ -178,12 +189,17 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
             data.records.unshift(incident);
           }
           incident.root = failed.has(parent) ? parent : null;
-          incident.failures = http?.ok === false ? incident.failures + 1 : 0;
+          const identity=group.length===1?group[0].pm_id+'/'+group[0].pid:null;
+          const continuous=incident.identity===identity&&seenThisRun.has(incident.id);
+          incident.failures = http?.ok === false && identity&&!incident.root&&!skipAction(app) ? (continuous?incident.failures:0) + 1 : 0;
+          incident.identity=identity;
+          seenThisRun.add(incident.id);
           if (!skipAction(app)) {
             await route(incident);
             await recover(app, group, incident);
           }
         } else if (incident && http?.ok !== null) {
+          seenThisRun.delete(incident.id);
           incident.end = at;
           incident.durationMs = at - incident.start;
         }
@@ -197,6 +213,7 @@ export function createIncidents({ config, now, readLog, send, reserve, restart, 
         }
       }
       data.records = data.records.filter((r,i) => !r.end || r.sent?.length || i < 100);
+      data.levels=levels.save();
       data.samples = [...samples];
       await persist(data);
     },

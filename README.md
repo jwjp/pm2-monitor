@@ -1,5 +1,13 @@
 # PM2 Monitor
 
+[Version 5 guide](V5.md) · [Documentation site](https://jiwon.io/pm2-monitor/) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+![PM2 Monitor analytics console using synthetic data](docs/console.png)
+
+Run `pm2-monitor mcp` for the read-only stdio server. Visit `/workspace` to
+review budgets and incident playback or manage resource limits. See the
+[v5 guide](V5.md) for the Agent, Hub, dependency probes and examples.
+
 [한국어](README.ko.md) · [Operations guide](PLATFORM.md) · [API](openapi.json) · [Releases](https://github.com/jwjp/pm2-monitor/releases)
 
 Try `npm run demo` after installation. Open `http://127.0.0.1:3031/console`
@@ -106,6 +114,7 @@ The script also accepts `--once` and `--dry-run` directly:
 | CPU Anomaly / CPU Anomaly Cleared | CPU exceeded its recent baseline or recovered. |
 | Memory Anomaly / Memory Anomaly Cleared | Memory exceeded its recent baseline or recovered. |
 | Daily Operations Report / Weekly Operations Report | Summary of completed calendar periods with observations. |
+| Monthly SLA Report | Completed monthly observations with per-service SLO and error budget summaries. |
 | Infrastructure Alert / Infrastructure Recovered | Host, monitor, boot, TCP, TLS, disk forecast or log check changed state. |
 | Automatic Recovery Paused / Automatic Recovery Failed | Restart budget reached or a reserved attempt could not complete. |
 | Escalation / Escalation Resolved | Unacknowledged incident crossed a configured delay or recovered. |
@@ -319,7 +328,7 @@ MONITOR_PEERS='{"east":{"url":"https://east.example.org","token":"replace-me"}}'
 | `DISK_PATHS` | empty | Comma-separated local paths, e.g. `/` or `C:\`. |
 | `DISK_MIN_FREE_PERCENT` | `10` | Minimum free space per filesystem, 1–95%. |
 | `ANOMALY_SIGMA` | `0` | Robust deviation multiplier up to 20. Zero disables it. Requires MAX_HISTORY ≥ 20 when enabled. |
-| `REPORTS` | empty | `daily`, `weekly` or `daily,weekly`. |
+| `REPORTS` | empty | Comma-separated daily, weekly and monthly reports. |
 | `MONITOR_PEERS` | `{}` | JSON map of up to 32 aliases to objects with an origin `url` and optional `token`. |
 | `STATUS_STALE_AFTER_MS` | `0` | Maximum age in milliseconds of the last successful check, measured from its start. Zero disables expiry. |
 | `STATUS_ALLOWED_HOSTS` | empty | Comma-separated host names, without port, that may be used to reach the status endpoint besides `localhost`, `127.0.0.1` and `[::1]`. Only used without `STATUS_TOKEN`. |
@@ -408,6 +417,16 @@ scheduled `--dry-run` serves the endpoint but writes neither file.
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/status?limit=5
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3031/metrics
 ```
+
+## Upgrading from 4.3.0
+
+Install the GitHub release tarball directly. Its package name is now
+`@jwjp/pm2-monitor` and the executable is still `pm2-monitor`. Existing JSON
+and SQLite data remain in place. New observation counters start on upgrade.
+Restart budgets survive monitor restarts, while the consecutive failure
+counter resets on process identity change or PM2 read error. Optional driver
+packages are resolved from the configuration directory. Back up this directory
+and use the same operating system account. See [V5.md](V5.md).
 
 ## Upgrading from 3.6.0
 

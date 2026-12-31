@@ -11,6 +11,7 @@ export function redact(text) {
 }
 
 const korean = {
+  'Monthly SLA Report':'월간 SLA 보고서',
   'Process Status Alert': '프로세스 상태 이상', 'Process Still Down': '프로세스 중단 지속',
   'Process Back Online': '프로세스 정상 복구', 'Process Status Cleared': '상태 경보 해제',
   'Process Restart Detected': '재시작 감지', 'Restart Failed': '재시작 실패',

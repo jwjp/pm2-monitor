@@ -1,0 +1,47 @@
+name: Publish container and documentation
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency: docs-and-container
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+      - id: deployment
+        uses: actions/deploy-pages@v4
+  container:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and smoke-test before pushing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then test "v$version" = "$GITHUB_REF_NAME"; fi
+          image=ghcr.io/jwjp/pm2-monitor
+          docker build -t "$image:$version" --label "org.opencontainers.image.source=https://github.com/jwjp/pm2-monitor" .
+          docker run --rm --network none -e DRY_RUN=true "$image:$version" doctor
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$version"
+          docker tag "$image:$version" "$image:latest"
+          docker push "$image:latest"

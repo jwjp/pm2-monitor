@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PM2 Monitor PLATFORM",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "cpu": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "memory": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "swap": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "load": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "rss": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "lag": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60000
+    },
+    "certDays": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3650
+    },
+    "diskHours": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8760
+    },
+    "logMB": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "failures": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "cooldownMinutes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1440
+    },
+    "maxRestarts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10
+    },
+    "retentionDays": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3650
+    },
+    "rate": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "tcp": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "tls": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "maintenance": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "runbooks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "public": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "logs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "host": {
+      "type": "boolean"
+    },
+    "reload": {
+      "type": "boolean"
+    },
+    "sqlite": {
+      "type": "string",
+      "minLength": 1
+    },
+    "language": {
+      "enum": [
+        "ko",
+        "en"
+      ]
+    },
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "type": {
+            "enum": [
+              "telegram",
+              "teams",
+              "ntfy",
+              "gotify",
+              "smtp",
+              "custom"
+            ]
+          }
+        }
+      }
+    },
+    "escalate": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "channel",
+          "minutes"
+        ]
+      }
+    },
+    "repair": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "slo": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "maximum": 100
+      }
+    },
+    "allocationMB": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      }
+    },
+    "agent": {
+      "type": "object",
+      "required": [
+        "name",
+        "url",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 256
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "group": {
+            "type": "string",
+            "minLength": 1
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 604800
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "enum": [
+              "api",
+              "queue",
+              "cron",
+              "mysql",
+              "postgres",
+              "redis",
+              "mariadb",
+              "websocket",
+              "dns"
+            ]
+          },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30000
+          }
+        }
+      }
+    }
+  }
+}

@@ -336,7 +336,12 @@ export function loadConfig(env = process.env, argv = []) {
     if (!config.channels.some(c => c.name === stage.channel)) errors.push('Unknown escalation channel.');
   }
   applyRoutes(config.channels);
-  if (config.reports.some((period) => !['daily', 'weekly'].includes(period))) errors.push('REPORTS accepts daily,weekly.');
+  if (config.reports.some((period) => !['daily', 'weekly','monthly'].includes(period))) errors.push('REPORTS accepts daily,weekly,monthly.');
+  for(const p of Object.values(config.platform.agents??{})){
+    if([config.web.token,config.web.admin].includes(p.key))errors.push('Agent keys must differ from access tokens.');
+  }
+  if(config.platform.agents&&!config.web.enabled)errors.push('PLATFORM.agents requires WEB_ENABLED.');
+  if(config.platform.agent&&[config.web.token,config.web.admin].includes(config.platform.agent.key))errors.push('Agent keys must differ from access tokens.');
   if ([...config.requiredApps, ...config.httpChecks.keys()].some((app) => config.excludedApps.includes(app))) {
     errors.push('REQUIRED_APPS and HTTP_CHECKS must not target EXCLUDED_APPS.');
   }

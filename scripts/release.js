@@ -23,11 +23,15 @@ if (action === 'bump') {
   const name = 'pm2-monitor-' + pkg.version;
   const image = 'jwjp/pm2-monitor:' + pkg.version;
   await fs.mkdir(out,{recursive:true});
-  run(process.execPath,[process.env.npm_execpath,'pack','--ignore-scripts','--pack-destination',out,'--silent']);
+  const packed=run(process.execPath,[process.env.npm_execpath,'pack','--ignore-scripts','--pack-destination',out,'--silent']);
   run('docker',['build','-q','--platform','linux/amd64','-t',image,'.']);
   run('docker',['save','-o',path.join(out,name + '-linux-amd64.tar'),image]);
   for (const file of ['compose.yaml','openapi.json','platform.example.json']) await fs.copyFile(file,path.join(out,file));
-  const artifacts = [name + '.tgz', name + '-linux-amd64.tar','compose.yaml','openapi.json','platform.example.json'];
+  await fs.rename(path.join(out,path.basename(packed)),path.join(out,name+'.tgz'));
+  const sbom=execFileSync(process.execPath,[process.env.npm_execpath,'sbom','--omit=dev','--sbom-format=cyclonedx'],{encoding:'utf8',maxBuffer:16777216});
+  await fs.writeFile(path.join(out,'sbom.cdx.json'),JSON.stringify(JSON.parse(sbom),null,2));
+  await fs.copyFile('platform.schema.json',path.join(out,'platform.schema.json'));
+  const artifacts = [name + '.tgz', name + '-linux-amd64.tar','compose.yaml','openapi.json','platform.example.json','platform.schema.json','sbom.cdx.json'];
   const sums = [];
   for (const file of artifacts) {
     const hash = createHash('sha256');

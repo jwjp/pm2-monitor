@@ -1,6 +1,7 @@
 const dayMs = 86400000;
 
 function periodStart(date, period) {
+  if(period==='monthly')return date.slice(0,7)+'-01';
   if (period === 'daily') return date;
   const mondayOffset = (new Date(date).getUTCDay() + 6) % 7;
   return new Date(Date.parse(date) - mondayOffset * dayMs).toISOString().slice(0, 10);
@@ -61,14 +62,14 @@ export function createReports(periods, timezone) {
         }
       }
     },
-    async flush(notify) {
+    async flush(notify, insights) {
       for (const [period, state] of buckets) {
-        const pending = state.pending.slice(0, 8);
+        const pending = state.pending.slice(0, insights ? 1 : 8);
         if (!pending.length) continue;
         const sent = await notify({
           app: 'pm2-monitor', apps: null, level: 'good', severity: 'warning',
-          title: period === 'daily' ? 'Daily Operations Report' : 'Weekly Operations Report',
-          message: pending.map(describe).join('\n'),
+          title: period === 'daily' ? 'Daily Operations Report' : period==='monthly'?'Monthly SLA Report':'Weekly Operations Report',
+          message: [pending.map(describe).join('\n'),insights?.(period,pending[0].start)].filter(Boolean).join('\n'),
         });
         if (sent) state.pending.splice(0, pending.length);
       }

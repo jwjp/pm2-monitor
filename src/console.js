@@ -159,7 +159,7 @@ function dashboard() {
 
 export const consolePage = shell('Operations', `
 <header><div><small>PM2 MONITOR / 04</small><h1 id="heading"></h1><strong id="live"></strong></div>
-<nav><a href="/" id="home"></a><button id="lang">EN / 한국어</button><button id="theme"></button><button id="token"></button></nav></header>
+<nav><a href="/" id="home"></a><a href="/workspace">SLO · 관리</a><button id="lang">EN / 한국어</button><button id="theme"></button><button id="token"></button></nav></header>
 <section><h2 id="host"></h2><div id="stats" class="line"></div></section>
 <section><h2 id="processes"></h2><nav><input id="search"><select id="state"><option id="all" value=""></option><option value="online">Online</option><option value="down" id="down"></option></select>
 <label id="rangeLabel" for="range"></label><select id="range"><option>30</option><option selected>120</option><option>360</option><option>1440</option></select><button id="csv"></button></nav>

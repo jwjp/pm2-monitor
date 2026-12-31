@@ -4,6 +4,7 @@ import { isLoopbackHost } from './config.js';
 import { DASHBOARD_HTML } from './dashboard.js';
 import { buildTrends } from './trends.js';
 import { consolePage, publicPage } from './console.js';
+import { workspacePage } from './workspace.js';
 
 const NO_ALERTS = { alerts: [], incidents: [], muted: [], channels: {} };
 // The page is self-contained: inline code only, requests only to this server, no framing.
@@ -30,7 +31,7 @@ const DASHBOARD_HEADERS = {
  */
 export function createStatusServer({ host, token, allowedHosts = [], history, getState, getAlerts = () => NO_ALERTS, logger = console,
   getOperations = () => ({}), getFleet = async () => [], staleAfterMs = 0, now = Date.now,
-  admin, rate = 600, archive, acknowledge, publicStatus }) {
+  admin, rate = 600, archive, acknowledge, publicStatus,platform }) {
   const clients = new Set();
   const limits = new Map();
   const server = http.createServer(async (req, res) => {
@@ -62,6 +63,25 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
     const url = new URL(req.url || '/', 'http://localhost');
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
+    if(path==='/admin/settings'||path.startsWith('/agent/')){
+      const name=path.startsWith('/agent/')?path.slice(7):null;
+      if(!platform||(name!==null?!platform.hub.authorized(name,req.headers.authorization):!admin||!matches(req,admin)))return sendJson(res,403,{error:'Access denied'});
+      if(name===null&&req.method==='GET')return sendJson(res,200,platform.settings.view());
+      if(req.method!=='POST')return sendJson(res,405,{error:'POST required'});
+      let body='';
+      for await(const chunk of req.setEncoding('utf8')){
+        body+=chunk;
+        if(body.length>65536)return sendJson(res,413,{error:'Request too large'});
+      }
+      let input;
+      try{input=JSON.parse(body);}catch{return sendJson(res,400,{error:'Bad JSON'});}
+      if(name!==null){
+        const ok=await platform.ingest(name,input);
+        return sendJson(res,ok?200:400,{ok});
+      }
+      const data=await platform.settings.change(input,ip);
+      return sendJson(res,data.error?400:200,data);
+    }
     if (path === '/admin/ack') {
       if (!admin || !acknowledge || !matches(req, admin)) return sendJson(res, 403, { error: 'Admin token required' });
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST required' });
@@ -77,7 +97,7 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
     }
 
     if (!['/', '/dashboard', '/healthz', '/readyz', '/metrics', '/alerts', '/operations', '/overview', '/fleet',
-      '/console', '/events', '/aggregate', '/public', '/public.json', '/status', '/status/latest', '/status/trends'].includes(path)) {
+      '/workspace','/quality','/console', '/events', '/aggregate', '/public', '/public.json', '/status', '/status/latest', '/status/trends'].includes(path)) {
       sendJson(res, 404, { error: 'Not Found' });
       return;
     }
@@ -86,6 +106,7 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       sendJson(res, 405, { error: 'Method Not Allowed' });
       return;
     }
+    if(path==='/workspace')return send(res,200,workspacePage,'text/html; charset=utf-8',DASHBOARD_HEADERS);
     if (path === '/public' || path === '/public.json') {
       if (!publicStatus) return sendJson(res, 404, { error: 'Not Found' });
       if (path === '/public') return send(res, 200, publicPage, 'text/html; charset=utf-8', DASHBOARD_HEADERS);
@@ -119,6 +140,11 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
+    if(path==='/quality'){
+      const month=url.searchParams.get('month');
+      if(month!==null&&!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))return sendJson(res,400,{error:'Expected YYYY-MM'});
+      return sendJson(res,200,platform?.quality(month??undefined)??[]);
+    }
     if (path === '/events') {
       if (clients.size >= 64) return sendJson(res, 503, { error: 'Stream limit reached' });
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
@@ -140,7 +166,7 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       return;
     }
     if (path === '/fleet') {
-      sendJson(res, 200, await getFleet());
+      sendJson(res, 200, [...await getFleet(),...platform?.hub.status()??[]]);
       return;
     }
     if (path === '/overview') {

@@ -17,6 +17,43 @@ async function start(options) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
+test('readiness follows polling, freshness and delivery without exposing app names', async () => {
+  let time = 1000;
+  let lastCheckOk = null;
+  let consecutiveFailures = 0;
+  const base = await start({
+    host: '127.0.0.1', staleAfterMs: 1000, now: () => time,
+    getState: () => ({ ...getState(), lastCycleAt: new Date(0).toISOString(), lastCheckOk }),
+    getAlerts: () => ({ channels: { ops: { consecutiveFailures, sent: 0, failed: 0, pending: 0 } } }),
+    history: { list: () => [{ processes: [{ name: 'api', pm_id: 0, status: 'online' }] }] },
+  });
+  const probe = () => fetch(base + '/readyz');
+  const metrics = async () => (await fetch(base + '/metrics')).text();
+  assert.equal((await probe()).status, 503);
+  lastCheckOk = true;
+  assert.equal((await probe()).status, 200);
+  assert.match(await metrics(), /^pm2_monitor_ready 1$/m);
+  time++;
+  const expired = await probe();
+  assert.equal(expired.status, 503);
+  assert.deepEqual(await expired.json(), { ok: false, lastCheckOk: true, stale: true, deliveryOk: true });
+  const health = await fetch(base + '/healthz');
+  assert.equal(health.status, 200);
+  assert.equal((await health.json()).stale, true);
+  const old = await metrics();
+  assert.match(old, /^pm2_monitor_stale 1$/m);
+  assert.doesNotMatch(old, /pm2_process_/);
+  time = 1000;
+  consecutiveFailures = 1;
+  assert.equal((await probe()).status, 503);
+  assert.match(await metrics(), /pm2_process_status/);
+  consecutiveFailures = 0;
+  lastCheckOk = false;
+  assert.equal((await probe()).status, 503);
+  lastCheckOk = true;
+  assert.equal((await fetch(base + '/readyz', { method: 'HEAD' })).status, 200);
+});
+
 test('a malformed Host header does not crash the server', async () => {
   const base = await start({ host: '127.0.0.1' });
   const { port } = new URL(base);

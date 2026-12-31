@@ -215,6 +215,8 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
     </div>
 
+    <div id="fleet"></div>
+    <div id="checks"></div>
     <div class="card" id="alerts-card" hidden>
       <div class="card-header"><span>Open problems</span></div>
       <div style="overflow-x: auto;">
@@ -248,6 +250,8 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         </table>
       </div>
     </div>
+    <div id="reports" hidden></div>
+    <div id="timeline" hidden></div>
   </div>
 
   <div id="tip" hidden></div>
@@ -306,10 +310,50 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         updateBadge(health);
         updateAlerts(await alertsRes.json());
         updateTable(snapshot ? snapshot.processes : [], await trendsRes.json());
+        loadOperations();
         document.getElementById('last-updated').textContent = 'Last successful check: ' + formatWhen(health.lastCycleAt) + (health.nextCheckAt ? ' · next: ' + formatWhen(health.nextCheckAt) : '');
       } catch (err) {
         setBadge('No data', 'bad');
         document.getElementById('last-updated').textContent = 'Fetch failed: ' + err.message;
+      }
+    }
+
+    function renderPanel(id, title, headings, rows) {
+      const panel = document.getElementById(id);
+      panel.hidden = !rows.length;
+      panel.className = 'card';
+      const row = (cells, tag) => '<tr>' + cells.map(value => '<' + tag + '>' +
+        escapeHtml(value) + '</' + tag + '>').join('') + '</tr>';
+      panel.innerHTML = '<div class="card-header">' + escapeHtml(title) + '</div>' +
+        '<div style="overflow:auto;max-height:320px"><table><thead>' + row(headings, 'th') +
+        '</thead><tbody>' + rows.map(cells => row(cells, 'td')).join('') + '</tbody></table></div>';
+    }
+
+    async function loadOperations() {
+      const options = { headers: getAuthHeaders() };
+      try {
+        const response = await fetch('/operations', options);
+        if (!response.ok) throw new Error();
+        const { timeline, reports, checks } = await response.json();
+        renderPanel('checks', 'Last checks', ['Target', 'Type', 'Result', 'Details'],
+          checks.map(c => [c.app, c.type, c.ok === null ? 'Skipped' : c.ok ? 'OK' : 'Failed', c.detail]));
+        renderPanel('reports', 'Current reporting periods', ['Period', 'From', 'Checks', 'Healthy', 'Outage starts'],
+          Object.entries(reports).filter(([, r]) => r.current).map(([period, { current: b }]) =>
+            [period, b.start, b.checks, (100 * b.healthy / b.checks).toFixed(2) + '%', b.outages]));
+        renderPanel('timeline', 'Alert and recovery timeline', ['Time', 'Target', 'Event', 'Outcome'],
+          timeline.map(e => [formatWhen(e.at), e.app, e.title, e.outcome]));
+      } catch {
+        for (const id of ['checks', 'reports', 'timeline']) document.getElementById(id).hidden = true;
+      }
+      try {
+        const response = await fetch('/fleet', options);
+        if (!response.ok) throw new Error();
+        const peers = await response.json();
+        renderPanel('fleet', 'Remote monitors', ['Server', 'Monitor', 'Last online / total', 'Open items', 'Last successful check'],
+          peers.map(p => [p.name, p.ready === null ? 'Unavailable' : p.ready ? 'Ready' : 'Degraded',
+            p.ready === null ? '-' : p.online + ' / ' + p.total, p.problems ?? '-', formatWhen(p.lastCycleAt)]));
+      } catch {
+        renderPanel('fleet', 'Remote monitors', ['Status'], [['Could not load server summaries']]);
       }
     }
 
@@ -328,8 +372,10 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
     // The table shows the last snapshot that could be read, which may be old.
     function updateBadge(health) {
       if (health.lastCheckOk === false) setBadge('PM2 unreadable · old data', 'bad');
+      else if (health.lastCheckOk == null) setBadge('Waiting for first check', 'warn');
+      else if (health.stale) setBadge('Check overdue · old data', 'bad');
       else if (!health.deliveryOk) setBadge('Alerts not delivered', 'bad');
-      else if (!health.lastCycleAt || Date.now() - new Date(health.lastCycleAt) > 5 * 60 * 1000) setBadge('Waiting for next check', 'warn');
+      else if (!health.lastCycleAt || (health.stale === undefined && Date.now() - new Date(health.lastCycleAt) > 300000)) setBadge('Waiting for next check', 'warn');
       else setBadge('Live', '');
     }
 

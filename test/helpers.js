@@ -26,7 +26,7 @@ export function memoryState(initial = null) {
 }
 
 /** Builds a monitor wired to an in-memory PM2 state, clock and notifier. */
-export function setup({ env = {}, processes = [], deliver = true, monitorState = null, history = null } = {}) {
+export function setup({ env = {}, processes = [], deliver = true, monitorState = null, history = null, checkHttp, readDisk } = {}) {
   const { config, errors } = loadConfig({ DRY_RUN: 'true', ...env });
   if (errors.length) throw new Error(errors.join('\n'));
 
@@ -44,6 +44,8 @@ export function setup({ env = {}, processes = [], deliver = true, monitorState =
 
   const monitor = createMonitor({
     config,
+    checkHttp,
+    readDisk,
     logger: silentLogger,
     notifier,
     heartbeat: {

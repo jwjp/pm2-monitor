@@ -16,17 +16,22 @@ const DASHBOARD_HEADERS = {
  * HTTP endpoints:
  *   GET /                    web dashboard (HTML)
  *   GET /dashboard           web dashboard (HTML)
- *   GET /healthz             liveness plus the time of the last completed check
+ *   GET /healthz             liveness plus the time of the last successful check
+ *   GET /readyz              readiness of PM2 polling and notification delivery
  *   GET /metrics             metrics in the Prometheus text format
  *   GET /alerts              open alerts, incidents, mutes and delivery counters
+ *   GET /operations          local checks, report buckets and notification timeline
+ *   GET /overview            aggregate counts for other monitors
+ *   GET /fleet               summaries of configured peers, never recursive
  *   GET /status[?limit=N]    status history, newest first (array)
  *   GET /status/latest       the most recent snapshot, or null
  *   GET /status/trends[?limit=N]  CPU and memory series of the last N snapshots
  */
-export function createStatusServer({ host, token, allowedHosts = [], history, getState, getAlerts = () => NO_ALERTS, logger = console }) {
-  const server = http.createServer((req, res) => {
+export function createStatusServer({ host, token, allowedHosts = [], history, getState, getAlerts = () => NO_ALERTS, logger = console,
+  getOperations = () => ({}), getFleet = async () => [], staleAfterMs = 0, now = Date.now }) {
+  const server = http.createServer(async (req, res) => {
     try {
-      route(req, res);
+      await route(req, res);
     } catch (error) {
       logger.error(`[Error] Status request failed: ${error.message}`);
       if (!res.headersSent) sendJson(res, 500, { error: 'Internal Server Error' });
@@ -34,12 +39,13 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
     }
   });
 
-  function route(req, res) {
+  async function route(req, res) {
     // A fixed base keeps a malformed Host header from throwing.
     const url = new URL(req.url || '/', 'http://localhost');
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
-    if (!['/', '/dashboard', '/healthz', '/metrics', '/alerts', '/status', '/status/latest', '/status/trends'].includes(path)) {
+    if (!['/', '/dashboard', '/healthz', '/readyz', '/metrics', '/alerts', '/operations', '/overview', '/fleet',
+      '/status', '/status/latest', '/status/trends'].includes(path)) {
       sendJson(res, 404, { error: 'Not Found' });
       return;
     }
@@ -52,11 +58,16 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       send(res, 200, DASHBOARD_HTML, 'text/html; charset=utf-8', DASHBOARD_HEADERS);
       return;
     }
-    if (path === '/healthz') {
+    if (path === '/healthz' || path === '/readyz') {
       // App names are only shown to clients that may also read /status.
-      const { watchingRestarts, ...state } = getState();
-      const deliveryOk = Object.values(getAlerts().channels).every((channel) => channel.consecutiveFailures === 0);
-      sendJson(res, 200, { ok: true, ...state, deliveryOk, ...(isAuthorized(req) ? { watchingRestarts } : {}) });
+      const state = getState();
+      const { ready, stale, deliveryOk } = readiness(state, getAlerts().channels, now(), staleAfterMs);
+      if (path === '/readyz') {
+        sendJson(res, ready ? 200 : 503, { ok: ready, lastCheckOk: state.lastCheckOk, stale, deliveryOk });
+        return;
+      }
+      const { watchingRestarts, ...publicState } = state;
+      sendJson(res, 200, { ok: true, ...publicState, deliveryOk, ...(staleAfterMs ? { stale } : {}), ...(isAuthorized(req) ? { watchingRestarts } : {}) });
       return;
     }
     if (!token && isLoopbackHost(host) && !isAllowedHost(req.headers.host)) {
@@ -68,10 +79,29 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
+    if (path === '/operations') {
+      sendJson(res, 200, getOperations());
+      return;
+    }
+    if (path === '/fleet') {
+      sendJson(res, 200, await getFleet());
+      return;
+    }
+    if (path === '/overview') {
+      const state = getState();
+      const { alerts, incidents, channels } = getAlerts();
+      const { ready } = readiness(state, channels, now(), staleAfterMs);
+      const processes = history.list(1)[0]?.processes ?? [];
+      sendJson(res, 200, {
+        ready, lastCycleAt: state.lastCycleAt, problems: alerts.length + incidents.length,
+        total: processes.length, online: processes.filter((p) => p.status === 'online').length,
+      });
+      return;
+    }
     if (path === '/metrics') {
       const snapshot = history?.list(1)[0] ?? null;
       const state = getState();
-      send(res, 200, formatPrometheusMetrics({ snapshot, state, ...getAlerts() }), 'text/plain; version=0.0.4; charset=utf-8');
+      send(res, 200, formatPrometheusMetrics({ snapshot, state, ...getAlerts(), now: now(), staleAfterMs }), 'text/plain; version=0.0.4; charset=utf-8');
       return;
     }
     if (path === '/alerts') {
@@ -117,8 +147,15 @@ export function createStatusServer({ host, token, allowedHosts = [], history, ge
   return server;
 }
 
+function readiness(state, channels, now, staleAfterMs) {
+  const deliveryOk = Object.values(channels).every((channel) => channel.consecutiveFailures === 0);
+  const age = now - Date.parse(state?.lastCycleAt);
+  const stale = staleAfterMs > 0 && (!Number.isFinite(age) || age > staleAfterMs);
+  return { deliveryOk, stale, ready: state?.lastCheckOk === true && !stale && deliveryOk };
+}
+
 /** Metrics in the Prometheus text format. A metric without samples is left out. */
-export function formatPrometheusMetrics({ snapshot, state, alerts = [], channels = {}, now = Date.now() }) {
+export function formatPrometheusMetrics({ snapshot, state, alerts = [], channels = {}, now = Date.now(), staleAfterMs = 0 }) {
   const lines = [];
   const metric = (name, type, help, samples) => {
     if (samples.length === 0) return;
@@ -130,9 +167,12 @@ export function formatPrometheusMetrics({ snapshot, state, alerts = [], channels
   };
   const single = (value) => [[{}, value]];
 
+  const { ready, stale } = readiness(state, channels, now, staleAfterMs);
   metric('pm2_monitor_up', 'gauge', '1 if the PM2 monitor is running.', single(1));
+  metric('pm2_monitor_ready', 'gauge', '1 if polling is current and all channels are healthy.', single(Number(ready)));
+  metric('pm2_monitor_stale', 'gauge', '1 if no successful check is within the configured age limit.', single(Number(stale)));
   metric('pm2_monitor_watching_restarts', 'gauge', 'Current number of apps being watched for stability.', single((state?.watchingRestarts ?? []).length));
-  metric('pm2_monitor_last_check_timestamp_seconds', 'gauge', 'Epoch timestamp of the last completed check.',
+  metric('pm2_monitor_last_check_timestamp_seconds', 'gauge', 'Epoch timestamp at the start of the last successful check.',
     state?.lastCycleAt ? single(Math.floor(Date.parse(state.lastCycleAt) / 1000)) : []);
   metric('pm2_monitor_last_check_success', 'gauge', '1 if the last check could read the PM2 process list, 0 if not.',
     typeof state?.lastCheckOk === 'boolean' ? single(Number(state.lastCheckOk)) : []);
@@ -146,7 +186,7 @@ export function formatPrometheusMetrics({ snapshot, state, alerts = [], channels
 
   // After a failed check, or before the first one, the newest snapshot is old.
   // Leaving its values out makes them absent in Prometheus instead of wrong.
-  const processes = state?.lastCheckOk ? snapshot?.processes ?? [] : [];
+  const processes = state?.lastCheckOk && !stale ? snapshot?.processes ?? [] : [];
   const perProcess = (items, value) => items.map((p) => [{ app: p.name, pm_id: p.pm_id }, value(p)]);
   const known = (field) => processes.filter((p) => typeof p[field] === 'number');
 

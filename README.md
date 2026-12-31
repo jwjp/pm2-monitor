@@ -94,6 +94,12 @@ The script also accepts `--once` and `--dry-run` directly:
 | Process Status Alert → Process Back Online | An instance is not `online` (a change such as `stopping` → `errored` is a new alert). Not sent for a status that "Restart Failed" already reported; its reminders still are. |
 | Process Status Cleared | An instance with an open status alert moved to a status in `IGNORE_STATUSES` (e.g. `errored` → `stopped`). |
 | App Removed | Every instance of an app left the PM2 process list (`pm2 delete`, or PM2 restarted without it). Its open alerts are closed. Scaling down is not reported. |
+| Required App Missing / Required App Present | A required name disappeared or returned, including a missing name on startup. Replaces App Removed for these apps. |
+| HTTP Check Failed / HTTP Check Recovered | An online app failed its GET probe or resumed returning 2xx. |
+| Disk Space Alert / Disk Space Recovered | A filesystem was unreadable or below the free space limit, or returned to normal. |
+| CPU Anomaly / CPU Anomaly Cleared | CPU exceeded its recent baseline or recovered. |
+| Memory Anomaly / Memory Anomaly Cleared | Memory exceeded its recent baseline or recovered. |
+| Daily Operations Report / Weekly Operations Report | Summary of completed calendar periods with observations. |
 | High CPU / Memory Usage → Back to Normal | Above the threshold for `RESOURCE_ALERT_SAMPLES` checks in a row. |
 | Memory Keeps Growing → Memory Growth Stopped | Opt-in, see [Memory growth](#memory-growth). |
 | Off-Hours Summary | What was held back outside `BUSINESS_HOURS`. |
@@ -146,8 +152,8 @@ or both. The level is the severity of the problem:
 
 | Severity | Alerts |
 | --- | --- |
-| `danger` | Process Status Alert, Restart Failed, Monitoring Failed |
-| `warning` | Process Restart Detected, High CPU / Memory Usage, Memory Keeps Growing, App Removed, Off-Hours Summary |
+| `danger` | Process Status Alert, Restart Failed, Monitoring Failed, Required App Missing, HTTP Check Failed |
+| `warning` | Process Restart Detected, High CPU / Memory Usage, Memory Keeps Growing, App Removed, Off-Hours Summary, disk alerts, anomalies and reports |
 
 The message that a problem is over goes wherever the problem went. Alerts about
 the monitor itself pass every `apps` filter. A message that combines several apps
@@ -202,6 +208,52 @@ alerts that are fixed. `all` also mutes "Monitoring Failed", for example during
 mute for longer than the interval of `CRON_SCHEDULE`. The app name is not checked;
 make sure it matches `pm2 ls`.
 
+## Optional checks and reports
+
+Start with the settings you need. These examples assume an app named `api`
+and an additional required worker. Restart the monitor after editing `.env`.
+
+```dotenv
+REQUIRED_APPS=api,worker
+HTTP_CHECKS='{"api":"http://127.0.0.1:3000/health"}'
+DISK_PATHS=/var/log
+ANOMALY_SIGMA=4
+REPORTS=daily,weekly
+```
+
+Required apps are checked by name. A stopped app is present and follows the
+usual status rules. Probes run after a successful PM2 read. HTTP checks run
+once per app with an online instance and skip muted or restarting apps.
+Use read-only endpoints, including in dry runs. Requests go directly to the
+configured URL without following redirects. A skip leaves an open HTTP
+problem untouched. Disk checks use free space available to this user.
+
+Anomaly detection compares each instance with its previous 20 online samples
+using the median plus `ANOMALY_SIGMA × 1.4826 × median absolute deviation`.
+The minimum increase is 10 CPU percentage points or 32 MB. Missing samples
+delay learning. The first breach freezes the threshold during the spike.
+The usual consecutive sample and recovery settings apply. Fixed limits remain
+independent. With the web server off the baseline history stays in memory.
+
+Reports count **observed checks**, so a 100% healthy rate covers only the
+times the monitor ran. A failed PM2 read, a non-ignored down process or a failed
+required, HTTP or disk check counts as unhealthy. A continuous unhealthy run
+counts as one outage start. CPU and memory are means of available online
+instance readings. Days and Monday-based weeks follow `CRON_TIMEZONE`.
+The first eligible check after a period ends sends its summary, respecting
+business hours. Up to 14 unsent periods of each kind survive restarts.
+One-off runs skip reporting.
+
+For a multi-server dashboard, install this version on each server and set
+`MONITOR_PEERS` on the central monitor. Use trusted HTTPS origins and each
+peer's own `STATUS_TOKEN`. The central server requests only `/overview`,
+caches results for 15 seconds and shows unreachable or unauthorized peers
+as unavailable. Browsers receive only aliases, counts, times and readiness.
+
+```dotenv
+MONITOR_PEERS='{"east":{"url":"https://east.example.org","token":"replace-me"}}'
+```
+
 ## Configuration reference
 
 | Variable | Default | Description |
@@ -247,6 +299,15 @@ make sure it matches `pm2 ls`.
 | `MAX_HISTORY` | `1440` | Number of snapshots to keep. |
 | `STATUS_SAVE_INTERVAL_MS` | `300000` (5 min) | How often the history file is rewritten; `0` saves after every check. Unsaved snapshots are written on shutdown. |
 | `STATUS_TOKEN` | empty | Bearer token for `/status`. Required when `HOST` is not a loopback address. |
+| `REQUIRED_APPS` | empty | Comma-separated PM2 names that must be present, even at startup. |
+| `HTTP_CHECKS` | `{}` | JSON map of PM2 names to HTTP(S) URLs, up to 32. |
+| `HTTP_CHECK_TIMEOUT_MS` | `5000` | Per-request timeout in milliseconds, 100–60000. |
+| `DISK_PATHS` | empty | Comma-separated local paths, e.g. `/` or `C:\`. |
+| `DISK_MIN_FREE_PERCENT` | `10` | Minimum free space per filesystem, 1–95%. |
+| `ANOMALY_SIGMA` | `0` | Robust deviation multiplier up to 20. Zero disables it. Requires MAX_HISTORY ≥ 20 when enabled. |
+| `REPORTS` | empty | `daily`, `weekly` or `daily,weekly`. |
+| `MONITOR_PEERS` | `{}` | JSON map of up to 32 aliases to objects with an origin `url` and optional `token`. |
+| `STATUS_STALE_AFTER_MS` | `0` | Maximum age in milliseconds of the last successful check, measured from its start. Zero disables expiry. |
 | `STATUS_ALLOWED_HOSTS` | empty | Comma-separated host names, without port, that may be used to reach the status endpoint besides `localhost`, `127.0.0.1` and `[::1]`. Only used without `STATUS_TOKEN`. |
 | `STATE_FILE` | `./monitor-state.json` | Alert and incident state. A relative path is relative to the project directory. Not read or written by one-off or dry runs. |
 | `STATE_SAVE_INTERVAL_MS` | `0` | How often that file is rewritten; `0` saves after every check and after each restart watch. Shutdown always saves. |
@@ -280,6 +341,10 @@ with the next delivered alert, or when no alert is waiting any more.
 ```text
 GET /                     Built-in interactive HTML web dashboard
 GET /dashboard            Same as GET /
+GET /readyz               Public readiness probe (200 or 503)
+GET /operations           Local checks, notification timeline and reporting buckets
+GET /overview             Local readiness, last successful check and counts for peers
+GET /fleet                Summaries from configured peers
 GET /healthz              {"ok":true,"lastCycleAt":"…","lastCheckOk":true,"running":false,"nextCheckAt":"…","deliveryOk":true}  (+ "watchingRestarts" when authorized)
 GET /metrics              Metrics in the Prometheus text format
 GET /alerts               Open alerts, incidents, mutes and delivery counters (JSON)
@@ -287,6 +352,24 @@ GET /status[?limit=N]     Status snapshots, newest first (JSON)
 GET /status/latest        The most recent snapshot, or null
 GET /status/trends[?limit=N]  CPU and memory series per instance, oldest first (JSON, at most 120 points)
 ```
+
+`/operations`, `/overview` and `/fleet` use the same authorization as `/status`.
+The timeline keeps the newest 200 notification attempts without message bodies
+or log excerpts. Outcomes are held, failed or accepted. Acceptance follows
+the routing policy and does not imply delivery to every channel.
+
+Use **`GET /healthz` for liveness** and **`GET /readyz` for monitoring readiness**.
+The public readiness probe returns HTTP 503 before the first successful poll, after a failed poll,
+when a channel has consecutive delivery failures, or when the last successful poll has expired.
+Otherwise it returns 200, even if a monitored app is down. The JSON fields are
+`ok`, `lastCheckOk`, `deliveryOk` and `stale`. No token is needed. Use this probe to
+alert an external uptime checker. Restarting the monitor won't fix an unavailable webhook.
+
+For checks every minute, try `STATUS_STALE_AFTER_MS=180000` to catch a stalled scheduler.
+Allow time for the longest scheduled gap and slow checks. With expiry enabled, `/healthz`
+includes `stale` and the dashboard flags overdue data. Prometheus exposes
+`pm2_monitor_ready` and `pm2_monitor_stale` as 0 or 1. Expired process samples disappear
+from `/metrics`, while `/status` retains history. A channel failure alone keeps samples visible.
 
 Open `http://localhost:3031` in your browser to view the **Web Dashboard** with the state of the monitor, open problems, and CPU and memory trends of each process. If `STATUS_TOKEN` is set, the dashboard provides a token entry dialog stored in local storage.
 

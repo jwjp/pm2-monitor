@@ -4,6 +4,8 @@ import { isWithinHours } from './hours.js';
 import { ALL_APPS } from './mutes.js';
 import { formatTime } from './notifier.js';
 import { detectMemoryGrowth } from './trends.js';
+import { anomalyLimits, inspectTargets, titles } from './checks.js';
+import { createReports } from './reports.js';
 
 const MONITOR_KEY = 'monitor::pm2';
 // Slack cuts a section at 3000 characters; the log excerpt must leave room for the message.
@@ -18,6 +20,8 @@ const GROUP_MAX_CHARS = 2500;
 export function createMonitor({
   config,
   listProcesses,
+  checkHttp,
+  readDisk,
   notifier,
   history = null,
   heartbeat = null,
@@ -29,8 +33,20 @@ export function createMonitor({
   sleep = (ms, signal) => delay(ms, undefined, { signal }),
 }) {
   const alerts = new AlertTracker({ repeatMs: config.alertRepeatMs });
+  const reports = createReports(config.runOnce ? [] : config.reports, config.timezone);
+  const timeline = [];
+  let checks = [];
+  const targetKeys = new Map();
+  const required = new Set(config.requiredApps);
+
+  function recordEvent(app, title, level, outcome) {
+    timeline.unshift({ at: new Date(now()).toISOString(), app, title, level, outcome });
+    if (timeline.length > 200) timeline.pop();
+  }
   const restartBaseline = new Map(); // instance key -> restart count at the last check
   const breaches = new Map(); // condition key -> consecutive threshold breaches
+  // A sustained spike must not redefine its own recovery threshold.
+  const anomalyBaselines = new Map();
   const watches = new Map(); // app name -> running restart watch
   const incidents = new Map(); // app name -> { notifiedAt, restarts }
   let knownApps = new Map(); // app name -> instance count at the last check
@@ -66,10 +82,12 @@ export function createMonitor({
       const entry = held.get(key) ?? { app, apps, title, count: 0, firstAt: now() };
       held.set(key, { ...entry, message: firstLine(message), count: entry.count + 1 });
       logger.log(`[Notify] Held until business hours: [${app}] ${title}`);
+      recordEvent(app, title, level, 'held');
       return true; // It is in the summary, so it must not be raised again.
     }
     const sent = await notifier.send({ app, title, message, level, severity, apps, now: new Date(now()) });
     delivery[sent ? 'sent' : 'failed'] = true;
+    recordEvent(app, title, level, sent ? 'accepted' : 'failed');
     return sent;
   }
 
@@ -87,7 +105,7 @@ export function createMonitor({
     });
     const sent = await notify({
       app: 'pm2-monitor',
-      apps: [...new Set(entries.flatMap((entry) => entry.apps))],
+      apps: entries.some((entry) => entry.apps === null) ? null : [...new Set(entries.flatMap((entry) => entry.apps))],
       title: 'Off-Hours Summary',
       message: `Outside business hours:\n${bulletList(lines)}`,
       level: 'warning',
@@ -130,9 +148,12 @@ export function createMonitor({
   function snapshot() {
     return {
       version: 1,
+      timeline: timeline.slice(),
+      reports: reports.save(),
       lastCycleAt,
       restartBaseline: Object.fromEntries(restartBaseline),
       breaches: Object.fromEntries(breaches),
+      anomalyBaselines: Object.fromEntries(anomalyBaselines),
       alerts: alerts.exportState(),
       incidents: Object.fromEntries(incidents),
       knownApps: Object.fromEntries(knownApps),
@@ -172,6 +193,17 @@ export function createMonitor({
 
   function applySavedState(saved) {
     alerts.importState(saved.alerts);
+    for (const [key, value] of numberRecord(saved.anomalyBaselines)) {
+      if (key.endsWith('-anomaly') && value > 0) anomalyBaselines.set(key, value);
+    }
+    reports.restore(saved.reports);
+    if (Array.isArray(saved.timeline)) {
+      for (const item of saved.timeline.slice(0, 200)) {
+        if (!item || !['at', 'app', 'title', 'level', 'outcome'].every((k) => typeof item[k] === 'string')) continue;
+        const { at, app, title, level, outcome } = item;
+        timeline.push({ at, app, title, level, outcome });
+      }
+    }
     for (const [key, count] of numberRecord(saved.restartBaseline)) restartBaseline.set(key, count);
     for (const [key, count] of numberRecord(saved.breaches)) {
       if (count > 0) breaches.set(key, count);
@@ -193,7 +225,7 @@ export function createMonitor({
     notifier.importPending?.(saved.outbox);
     for (const entry of Array.isArray(saved.held) ? saved.held : []) {
       const valid = entry && ['app', 'title', 'message'].every((field) => typeof entry[field] === 'string')
-        && Array.isArray(entry.apps) && finiteNumber(entry.count) !== null && finiteNumber(entry.firstAt) !== null;
+        && (entry.apps === null || Array.isArray(entry.apps)) && finiteNumber(entry.count) !== null && finiteNumber(entry.firstAt) !== null;
       if (valid) held.set(`${entry.app}::${entry.title}`, entry);
     }
     const cycleAt = finiteNumber(saved.lastCycleAt);
@@ -258,6 +290,9 @@ export function createMonitor({
           message: `Could not read the PM2 process list${action === 'repeat' ? ` (failing for ${formatDuration(now() - since)})` : ''}.\n${error.message}`,
           level: 'danger',
         }));
+        checks = [];
+        reports.record(startedAt, null, false);
+        if (!isOffHours()) await reports.flush(notify);
         countUndelivered();
         await saveState();
         return { ok: false, error };
@@ -275,6 +310,8 @@ export function createMonitor({
       await closeRecoveredIncidents(processes, restartedApps);
       await checkInstances(processes);
       await detectRemovedApps(processes);
+      reports.record(startedAt, processes, processes.every(isHealthy) && !checks.some((c) => c.ok === false));
+      if (!isOffHours()) await reports.flush(notify);
 
       if (history) {
         history.add({ timestamp: new Date(startedAt).toISOString(), processes });
@@ -611,6 +648,7 @@ export function createMonitor({
       else removedApps.set(app, count);
     }
     knownApps = next;
+    for (const app of required) removedApps.delete(app);
     for (const app of current.keys()) removedApps.delete(app);
 
     const batch = [];
@@ -651,6 +689,22 @@ export function createMonitor({
   async function checkInstances(processes) {
     const live = new Set();
     const batch = [];
+    const limitFor = config.anomalySigma && history ? anomalyLimits(history, config.anomalySigma) : null;
+    const skip = (app) => watches.has(app) || isMuted(app);
+    checks = await inspectTargets(config, processes, { checkHttp, readDisk, skip });
+    targetKeys.clear();
+    for (const { app, type, path, ok, detail } of checks) {
+      const key = 'target::' + type + '::' + (path ?? app);
+      targetKeys.set(key, { app, pm_id: null, type });
+      if (ok === null || skip(app)) continue;
+      const severity = type === 'disk' ? 'warning' : 'danger';
+      handleCondition(batch, key, !ok, '', (action, since) => ({
+        app, ...(type === 'disk' ? { apps: null } : {}),
+        title: titles[type][action === 'resolve' ? 1 : 0],
+        level: action === 'resolve' ? 'good' : severity, severity,
+        message: detail + ongoing(action, since),
+      }));
+    }
 
     for (const proc of processes) {
       const key = instanceKey(proc);
@@ -684,20 +738,38 @@ export function createMonitor({
         checkResource(batch, proc, `${key}::memory`, { label: 'Memory', value: memory, limit: limits.memoryMb, unit: 'MB' });
       }
       if (history && config.memoryGrowth.percent > 0) checkMemoryGrowth(batch, proc, `${key}::growth`);
+      if (limitFor) {
+        for (const field of ['cpu', 'memory']) {
+          const condition = key + '::' + field + '-anomaly';
+          const limit = anomalyBaselines.get(condition) ?? limitFor(key, field);
+          if (limit === null || !Number.isFinite(proc[field])) continue;
+          checkResource(batch, proc, condition, {
+            label: field === 'cpu' ? 'CPU' : 'Memory', value: proc[field],
+            limit: Number(limit.toFixed(2)), unit: field === 'cpu' ? '%' : 'MB', anomaly: true,
+          });
+          if (breaches.has(condition)) anomalyBaselines.set(condition, limit);
+          else anomalyBaselines.delete(condition);
+        }
+      }
     }
     await sendBatch(batch);
 
     const isLive = (conditionKey) => {
       if (conditionKey === MONITOR_KEY) return true;
+      if (targetKeys.has(conditionKey)) return true;
+      if (conditionKey.endsWith('-anomaly') && !config.anomalySigma) return false;
       return live.has(conditionKey.slice(0, conditionKey.lastIndexOf('::')));
     };
     alerts.prune(isLive);
+    for (const key of anomalyBaselines.keys()) {
+      if (!isLive(key)) anomalyBaselines.delete(key);
+    }
     for (const key of breaches.keys()) {
       if (!isLive(key)) breaches.delete(key);
     }
   }
 
-  function checkResource(batch, proc, key, { label, value, limit, unit }) {
+  function checkResource(batch, proc, key, { label, value, limit, unit, anomaly = false }) {
     const samples = config.resourceAlertSamples;
     const streak = breaches.get(key) ?? 0;
     const clearAt = Number((limit * (config.resourceClearPercent / 100)).toFixed(2));
@@ -708,10 +780,10 @@ export function createMonitor({
 
     const threshold = `threshold ${limit}${unit}${breaching && value <= limit ? `, clears at ${clearAt}${unit}` : ''}`;
     handleCondition(batch, key, count >= samples, '', (action, since) => (action === 'resolve'
-      ? { app: proc.name, title: `${label} Usage Back to Normal`, message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold}).`, level: 'good', severity: 'warning' }
+      ? { app: proc.name, title: anomaly ? label + ' Anomaly Cleared' : `${label} Usage Back to Normal`, message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold}).`, level: 'good', severity: 'warning' }
       : {
         app: proc.name,
-        title: `High ${label} Usage`,
+        title: anomaly ? label + ' Anomaly' : `High ${label} Usage`,
         message: `Instance \`${proc.pm_id}\` ${label} usage is \`${value}${unit}\` (${threshold})${samples > 1 ? ` for ${samples} consecutive checks` : ''}${ongoing(action, since)}.`,
         level: 'warning',
       }));
@@ -747,6 +819,7 @@ export function createMonitor({
 
   return {
     runCycle,
+    getOperations: () => ({ checks, timeline, reports: reports.save() }),
     getState: () => ({
       lastCycleAt: lastCycleAt === null ? null : new Date(lastCycleAt).toISOString(),
       lastCheckOk,
@@ -756,7 +829,7 @@ export function createMonitor({
     /** Open problems for the status server. App names are included, so it needs authorization. */
     getAlerts: () => ({
       alerts: alerts.exportState().map(({ key, since, lastSentAt, signature }) => ({
-        ...parseConditionKey(key),
+        ...(targetKeys.get(key) ?? parseConditionKey(key)),
         detail: signature,
         since: new Date(since).toISOString(),
         delivered: lastSentAt !== null,
@@ -788,6 +861,8 @@ export function createMonitor({
 /** "<app>#<pm_id>::<type>" as fields. App names may contain "#" and "::". */
 function parseConditionKey(key) {
   if (key === MONITOR_KEY) return { app: 'pm2-monitor', pm_id: null, type: 'pm2' };
+  const target = /^target::(disk|required|http)::(.*)$/.exec(key);
+  if (target) return { app: target[1] === 'disk' ? 'pm2-monitor' : target[2], pm_id: null, type: target[1] };
   const typeAt = key.lastIndexOf('::');
   const idAt = key.lastIndexOf('#', typeAt);
   return { app: key.slice(0, idAt), pm_id: Number(key.slice(idAt + 1, typeAt)), type: key.slice(typeAt + 2) };
@@ -801,7 +876,7 @@ function groupedAlert(items) {
   const severity = items.some((alert) => (alert.severity ?? (alert.level === 'warning' ? 'warning' : 'danger')) === 'danger') ? 'danger' : 'warning';
   return {
     app: `${apps.length} app(s)`,
-    apps,
+    apps: items.every((item) => item.apps === null) ? null : apps,
     title,
     message: `${items.length} alerts at once:\n${bulletList(items.map(({ app, message }) => `${app}: ${firstLine(message)}`))}`,
     level,

@@ -27,6 +27,7 @@ import { createMonitor, formatDuration } from './src/monitor.js';
 import { createStatusServer } from './src/server.js';
 import { createHeartbeat } from './src/heartbeat.js';
 import { readLogTail } from './src/logs.js';
+import { checkHttp, readDisk, createFleetReader } from './src/probes.js';
 import { MUTE_COMMANDS, createMuteStore, runMuteCommand } from './src/mutes.js';
 
 // Load .env next to this script, so it works whatever the working directory is.
@@ -59,8 +60,8 @@ async function main() {
   // or state file would race with a monitor already running under PM2. A dry run
   // delivers nothing, so saving its alerts as sent would silence the real ones.
   const persist = !config.runOnce && !config.dryRun;
-  const history = config.web.enabled && !config.runOnce
-    ? createHistory({ file: persist ? path.resolve(projectDir, config.web.historyFile) : null, maxEntries: config.web.maxHistory, saveIntervalMs: config.web.saveIntervalMs })
+  const history = (config.web.enabled || config.anomalySigma) && !config.runOnce
+    ? createHistory({ file: persist && config.web.enabled ? path.resolve(projectDir, config.web.historyFile) : null, maxEntries: config.web.maxHistory, saveIntervalMs: config.web.saveIntervalMs })
     : null;
   await history?.load();
   const monitorState = persist
@@ -71,6 +72,8 @@ async function main() {
 
   const monitor = createMonitor({
     config,
+    checkHttp,
+    readDisk,
     listProcesses: shareInFlight(() => listPm2Processes(config, { usageReader })),
     mutes: muteStore,
     notifier: createNotifier({
@@ -96,7 +99,7 @@ async function main() {
 
   let task = null;
   const getState = () => ({ ...monitor.getState(), nextCheckAt: task?.getNextRun()?.toISOString() ?? null });
-  const server = config.web.enabled ? startServer(config, history, { getState, getAlerts: monitor.getAlerts }) : null;
+  const server = config.web.enabled ? startServer(config, history, { getState, getAlerts: monitor.getAlerts, getOperations: monitor.getOperations }) : null;
 
   // Before the first check, so a stop during it also ends cleanly. PM2's
   // 'shutdown' message would otherwise be lost, and PM2 would wait for kill_timeout.
@@ -139,9 +142,12 @@ async function main() {
   console.log(`[Info] Next scheduled check: ${next ? next.toISOString() : 'none'}`);
 }
 
-function startServer(config, history, { getState, getAlerts }) {
+function startServer(config, history, { getState, getAlerts, getOperations }) {
   const { host, port, token, allowedHosts } = config.web;
-  const server = createStatusServer({ host, token, allowedHosts, history, getState, getAlerts });
+  const server = createStatusServer({
+    host, token, allowedHosts, staleAfterMs: config.web.staleAfterMs, history, getState, getAlerts,
+    getOperations, getFleet: createFleetReader(config.peers),
+  });
 
   server.on('error', (error) => {
     console.error(`[Error] Status server failed: ${error.message}`);

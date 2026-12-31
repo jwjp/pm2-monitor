@@ -17,6 +17,11 @@ test('config: defaults load with a valid webhook', () => {
   assert.equal(config.alertRepeatMs, 30 * 60 * 1000);
   assert.equal(config.resourceAlertSamples, 2);
   assert.equal(config.web.host, '127.0.0.1');
+  assert.equal(config.web.staleAfterMs, 0);
+  assert.equal(loadConfig({ DRY_RUN: 'true', STATUS_STALE_AFTER_MS: '90000' }).config.web.staleAfterMs, 90000);
+  for (const value of ['-1', '0.5', 'invalid']) {
+    assert.match(loadConfig({ DRY_RUN: 'true', STATUS_STALE_AFTER_MS: value }).errors.join(), /STATUS_STALE_AFTER_MS/);
+  }
   assert.equal(config.timezone, 'Asia/Seoul');
   assert.equal(config.windowsUsageFallback, true);
   assert.equal(config.web.saveIntervalMs, 5 * 60 * 1000);

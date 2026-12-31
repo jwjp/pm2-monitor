@@ -272,6 +272,7 @@ export function loadConfig(env = process.env, argv = []) {
       host: string('HOST', '127.0.0.1'),
       port: number('PORT', 3031, { min: 0, max: 65535, integer: true }),
       token: read('STATUS_TOKEN'),
+      staleAfterMs: number('STATUS_STALE_AFTER_MS', 0, { min: 0, max: Number.MAX_SAFE_INTEGER, integer: true }),
       // Host headers accepted besides loopback names while no token is set.
       allowedHosts: allowedHosts(),
       historyFile: string('STATUS_LOG_FILE', './status-history.json'),

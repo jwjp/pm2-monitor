@@ -247,6 +247,7 @@ make sure it matches `pm2 ls`.
 | `MAX_HISTORY` | `1440` | Number of snapshots to keep. |
 | `STATUS_SAVE_INTERVAL_MS` | `300000` (5 min) | How often the history file is rewritten; `0` saves after every check. Unsaved snapshots are written on shutdown. |
 | `STATUS_TOKEN` | empty | Bearer token for `/status`. Required when `HOST` is not a loopback address. |
+| `STATUS_STALE_AFTER_MS` | `0` | Maximum age in milliseconds of the last successful check, measured from its start. Zero disables expiry. |
 | `STATUS_ALLOWED_HOSTS` | empty | Comma-separated host names, without port, that may be used to reach the status endpoint besides `localhost`, `127.0.0.1` and `[::1]`. Only used without `STATUS_TOKEN`. |
 | `STATE_FILE` | `./monitor-state.json` | Alert and incident state. A relative path is relative to the project directory. Not read or written by one-off or dry runs. |
 | `STATE_SAVE_INTERVAL_MS` | `0` | How often that file is rewritten; `0` saves after every check and after each restart watch. Shutdown always saves. |
@@ -287,6 +288,19 @@ GET /status[?limit=N]     Status snapshots, newest first (JSON)
 GET /status/latest        The most recent snapshot, or null
 GET /status/trends[?limit=N]  CPU and memory series per instance, oldest first (JSON, at most 120 points)
 ```
+
+Use **`GET /healthz` for liveness** and **`GET /readyz` for monitoring readiness**.
+The public readiness probe returns HTTP 503 before the first successful poll, after a failed poll,
+when a channel has consecutive delivery failures, or when the last successful poll has expired.
+Otherwise it returns 200, even if a monitored app is down. The JSON fields are
+`ok`, `lastCheckOk`, `deliveryOk` and `stale`. No token is needed. Use this probe to
+alert an external uptime checker. Restarting the monitor won't fix an unavailable webhook.
+
+For checks every minute, try `STATUS_STALE_AFTER_MS=180000` to catch a stalled scheduler.
+Allow time for the longest scheduled gap and slow checks. With expiry enabled, `/healthz`
+includes `stale` and the dashboard flags overdue data. Prometheus exposes
+`pm2_monitor_ready` and `pm2_monitor_stale` as 0 or 1. Expired process samples disappear
+from `/metrics`, while `/status` retains history. A channel failure alone keeps samples visible.
 
 Open `http://localhost:3031` in your browser to view the **Web Dashboard** with the state of the monitor, open problems, and CPU and memory trends of each process. If `STATUS_TOKEN` is set, the dashboard provides a token entry dialog stored in local storage.
 

@@ -189,7 +189,10 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
     (`breaches`), which is saved with the state.
 18. **Stale data**: `lastCheckOk` is false after a failed check and null before
     the first one. `/metrics` leaves out process values then, and the dashboard
-    says so. Delivery problems show in `getStats()` (per channel) and
+    says so. Share the optional `STATUS_STALE_AFTER_MS` age check across the
+    dashboard, metrics and public `/readyz`. Channel failure also returns 503
+    on `/readyz` but keeps fresh samples visible. Keep `/healthz` for liveness.
+    Delivery problems show in `getStats()` (per channel) and
     `undeliveredChecks` (no channel at all), which can pause the heartbeat.
 19. **Severity** is that of the problem (`danger` or `warning`), while `level` is
     the color of the message. Every `level: 'good'` alert must set the
@@ -285,3 +288,5 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
 - Keep README (users) and this file (contributors) in sync with behavior
   changes, including the "Upgrading" section for anything breaking.
 - Commit messages: imperative subject line, a body explaining what and why.
+  End every commit (including squash and merge commits) with a blank line and
+  the exact trailer `Co-authored-by: Codex <codex@openai.com>`.

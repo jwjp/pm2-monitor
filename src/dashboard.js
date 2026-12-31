@@ -328,8 +328,10 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
     // The table shows the last snapshot that could be read, which may be old.
     function updateBadge(health) {
       if (health.lastCheckOk === false) setBadge('PM2 unreadable · old data', 'bad');
+      else if (health.lastCheckOk == null) setBadge('Waiting for first check', 'warn');
+      else if (health.stale) setBadge('Check overdue · old data', 'bad');
       else if (!health.deliveryOk) setBadge('Alerts not delivered', 'bad');
-      else if (!health.lastCycleAt || Date.now() - new Date(health.lastCycleAt) > 5 * 60 * 1000) setBadge('Waiting for next check', 'warn');
+      else if (!health.lastCycleAt || (health.stale === undefined && Date.now() - new Date(health.lastCycleAt) > 300000)) setBadge('Waiting for next check', 'warn');
       else setBadge('Live', '');
     }
 

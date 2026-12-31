@@ -45,7 +45,7 @@ async function main() {
   const { config, errors, warnings } = loadConfig(demo ? {
     DRY_RUN: 'true', PORT: process.env.PORT || '3031', CRON_SCHEDULE: '*/5 * * * * *',
     HOST: originalEnv.HOST || '127.0.0.1', STATUS_TOKEN: originalEnv.STATUS_TOKEN,
-    PLATFORM: '{"public":{"gateway":"API","billing":"Payments"}}', REPORTS: 'daily,weekly',
+    PLATFORM: '{"slo":{"gateway":99.9,"billing":99.5},"public":{"gateway":"API","billing":"Payments"}}', REPORTS: 'daily,weekly',
   } : process.env, args);
   if (await cli(args, config, errors, projectDir)) return;
   if (args[0] && !demo && !args[0].startsWith('-') && !MUTE_COMMANDS.includes(args[0])) throw new Error('Unknown command');
@@ -156,9 +156,10 @@ async function main() {
 
   // With no state file this only records restart counts. A saved file continues
   // open alerts and reports restarts that happened while this process was down.
-  await monitor.runCycle();
+  const cycle=async()=>{const result=await monitor.runCycle();await platform.publish(result,monitor.getAlerts());server?.emit('snapshot');};
+  await cycle();
   if (shuttingDown) return;
-  const runScheduled = () => monitor.runCycle().then(() => server?.emit('snapshot')).catch((error) => console.error(`[Error] Check failed: ${error.stack || error.message}`));
+  const runScheduled = () => cycle().catch((error) => console.error(`[Error] Check failed: ${error.stack || error.message}`));
   task = cron.schedule(config.schedule, runScheduled, { timezone: config.timezone, name: 'pm2-monitor' });
   const next = task.getNextRun();
   console.log(`[Info] Next scheduled check: ${next ? next.toISOString() : 'none'}`);
@@ -169,6 +170,7 @@ function startServer(config, history, { getState, getAlerts, getOperations, plat
   const server = createStatusServer({
     host, token, allowedHosts, staleAfterMs: config.web.staleAfterMs, history, getState, getAlerts,
     getOperations, getFleet: createFleetReader(config.peers),
+    platform,
     admin: config.web.admin, rate: config.platform.rate, archive, acknowledge: platform.acknowledge,
     publicStatus: Object.keys(config.platform.public ?? {}).length ? platform.publicStatus : null,
   });

@@ -1,4 +1,5 @@
 import { parseBusinessHours } from './hours.js';
+import { validateExtensions } from './extensions.js';
 
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const label = (v) => typeof v === 'string' && v.trim() && v.length <= 512 && !/[\r\n\0]/.test(v);
@@ -22,7 +23,8 @@ export function parseOptions(raw, errors) {
     };
     const maps = ['tcp', 'tls', 'maintenance', 'runbooks', 'dependencies', 'public', 'logs'];
     const flags = ['host', 'reload'];
-    fields(o, [...Object.keys(ranges), ...maps, ...flags, 'repair', 'channels', 'escalate', 'language', 'sqlite'], 'fields');
+    fields(o, [...Object.keys(ranges), ...maps, ...flags, 'repair', 'channels', 'escalate', 'language', 'sqlite','slo','allocationMB','agents','agent','checks'], 'fields');
+    validateExtensions(o,check);
     for (const [key, max] of Object.entries(ranges)) {
       if (key in o) check(Number.isInteger(o[key]) && o[key] >= 1 && o[key] <= max, key);
     }

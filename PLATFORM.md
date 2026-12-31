@@ -7,7 +7,7 @@ and verify them with `sha256sum -c SHA256SUMS` in the download directory.
 The npm registry package with the same name belongs to another publisher.
 
 ```sh
-npm install -g ./pm2-monitor-4.3.0.tgz
+npm install -g ./pm2-monitor-5.0.0.tgz
 mkdir my-monitor
 cd my-monitor
 pm2-monitor demo
@@ -121,7 +121,7 @@ archive remains until replay, including after history retention expires.
 ## Docker
 
 ```sh
-docker load -i pm2-monitor-4.3.0-linux-amd64.tar
+docker load -i pm2-monitor-5.0.0-linux-amd64.tar
 # Set STATUS_TOKEN in the shell or a private .env first
 docker compose -f compose.yaml up -d --no-build
 ```

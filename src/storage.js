@@ -76,6 +76,9 @@ export function createJournal(file, enabled) {
 export async function openArchive(file, retentionDays = 90) {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(file);
+  try {
+    if(db.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw new Error('SQLite consistency check failed');
+  }catch(error){db.close();throw error;}
   db.exec(`PRAGMA busy_timeout=3000;
     PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS history (ts INTEGER PRIMARY KEY, snapshot TEXT NOT NULL);

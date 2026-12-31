@@ -14,7 +14,7 @@ test('target configuration rejects unsafe or malformed settings without logging 
     { HTTP_CHECKS: '{"api":"https://secret@example.org"}' },
     { MONITOR_PEERS: '{"a":{"url":"https://example.org/path","token":"secret"}}' },
     { MONITOR_PEERS: 'secret' }, { HTTP_CHECK_TIMEOUT_MS: '-1' }, { DISK_MIN_FREE_PERCENT: '101' },
-    { REPORTS: 'monthly' }, { REQUIRED_APPS: 'pm2-monitor' }, { ANOMALY_SIGMA: '2', MAX_HISTORY: '10' },
+    { REPORTS: 'yearly' }, { REQUIRED_APPS: 'pm2-monitor' }, { ANOMALY_SIGMA: '2', MAX_HISTORY: '10' },
   ]) {
     const { errors } = loadConfig({ DRY_RUN: 'true', ...env });
     assert.ok(errors.length);

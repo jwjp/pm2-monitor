@@ -1,8 +1,22 @@
 {
-  "name": "pm2-monitor",
-  "version": "4.3.0",
-  "bin": { "pm2-monitor": "bin.js" },
-  "files": ["bin.js","pm2-monitor.js","src","README.ko.md","platform.example.json","openapi.json","ecosystem.config.cjs","CHANGELOG.md","PLATFORM.md"],
+  "name": "@jwjp/pm2-monitor",
+  "version": "5.0.0",
+  "bin": {
+    "pm2-monitor": "bin.js"
+  },
+  "files": [
+    "bin.js",
+    "pm2-monitor.js",
+    "src",
+    "README.ko.md",
+    "platform.example.json",
+    "openapi.json",
+    "ecosystem.config.cjs",
+    "CHANGELOG.md",
+    "PLATFORM.md",
+    "V5.md",
+    "platform.schema.json"
+  ],
   "repository": "github:jwjp/pm2-monitor",
   "description": "Monitors PM2 processes and sends Slack and Discord alerts for restarts, status problems and high resource usage.",
   "main": "pm2-monitor.js",
@@ -21,7 +35,13 @@
     "unmute": "node pm2-monitor.js unmute",
     "test": "node --test",
     "test:pm2": "node --test integration/pm2.mjs",
-    "check": "node --check pm2-monitor.js && node --test"
+    "check": "node --check pm2-monitor.js && node --test",
+    "lint": "eslint src test scripts pm2-monitor.js",
+    "typecheck": "tsc -p tsconfig.json",
+    "format:check": "prettier --check src/extensions.js src/federation.js src/mcp.js src/service-levels.js src/settings.js src/workspace.js test/v5.test.js scripts/soak.js",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-include=src/*.js",
+    "benchmark": "node --expose-gc scripts/soak.js",
+    "mcp": "node bin.js mcp"
   },
   "author": "",
   "license": "Unlicense",
@@ -34,5 +54,12 @@
     "node-cron": "^4.6.0",
     "nodemailer": "^11.4.1",
     "systeminformation": "^6.7.1"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@types/node": "^22.20.8",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3"
   }
 }

@@ -300,7 +300,8 @@ export function createMonitor({
         }));
         checks = [];
         reports.record(startedAt, null, false);
-        if (!isOffHours()) await reports.flush(notify);
+        platform?.interrupt();
+        if (!isOffHours()) await reports.flush(notify,platform?.insights);
         countUndelivered();
         await saveState();
         return { ok: false, error };
@@ -318,8 +319,8 @@ export function createMonitor({
       await closeRecoveredIncidents(processes, restartedApps);
       await checkInstances(processes);
       await detectRemovedApps(processes);
-      reports.record(startedAt, processes, processes.every(isHealthy) && !checks.some((c) => c.ok === false));
-      if (!isOffHours()) await reports.flush(notify);
+      reports.record(startedAt, processes, processes.every(isHealthy) && !checks.some((c) => c.ok === false && !c.path?.startsWith('slo/')));
+      if (!isOffHours()) await reports.flush(notify,platform?.insights);
 
       if (history) {
         history.add({ timestamp: new Date(startedAt).toISOString(), processes });
@@ -705,6 +706,10 @@ export function createMonitor({
         const { results, sample } = await platform.collect(checks);
         checks.push(...results);
         await platform.observe(processes, checks, sample, isMuted, skip);
+        for(const s of platform.quality()){
+          if(s.target!==null)checks.push({app:s.app,type:'infra',path:'slo/'+s.app,ok:!s.atRisk,
+            detail:s.app+' SLO '+s.target+'%, observed '+s.monthly.uptime+'%, remaining budget '+s.budget.remaining+' checks'});
+        }
       } catch (error) {
         logger.error('[Error] Additional checks failed: ' + error.message);
       }

@@ -1,10 +1,18 @@
 # PM2 Monitor 한국어 안내
 
+[버전 5 가이드](V5.md) · [문서 사이트](https://jiwon.io/pm2-monitor/)
+
+설치 후 `pm2-monitor mcp`로 조회 전용 MCP 서버를 시작할 수 있습니다.
+`/workspace`에서 월간 목표와 잔여 오류 예산을 확인하고 장애 발생 전후 수치를 재생하세요.
+관리자 토큰으로는 리소스 임계치를 수정하거나 이전 버전으로 복원할 수 있습니다.
+가동률과 예산은 실제 관측한 점검 횟수를 기준으로 계산합니다.
+추가 DB 점검 드라이버는 설정 디렉터리에 설치하며 서버 간 전송은 기본으로 꺼져 있습니다.
+
 Node.js 24를 권장합니다. [GitHub 릴리스](https://github.com/jwjp/pm2-monitor/releases/latest)에서
 설치 파일과 SHA256SUMS를 내려받아 검증하세요. npm 레지스트리의 동명 패키지는 다른 프로젝트입니다.
 
 ```powershell
-npm install --global ./pm2-monitor-4.3.0.tgz
+npm install --global ./pm2-monitor-5.0.0.tgz
 mkdir my-monitor
 cd my-monitor
 pm2-monitor demo

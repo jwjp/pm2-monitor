@@ -53,6 +53,12 @@ src/probes.js      injected HTTP and disk readers, cached peer summaries
 src/reports.js     calendar aggregation and bounded pending reports
 src/options.js     validation for PLATFORM JSON, never print raw options
 src/platform.js    injects platform readers, journal, reload and recovery
+src/service-levels.js observed UTC daily aggregates, budgets, weekly comparisons
+src/mcp.js         read-only stdio tools using fixed local status endpoints
+src/extensions.js  optional dependency checks, fixed queries and deadlines
+src/federation.js  per-agent credentials, bounded incident summaries and liveness
+src/settings.js    admin-only allowlist, revision and rollback handling
+src/workspace.js   service-level dashboard, replay and settings
 src/host.js        host counters, TLS/TCP, disk forecasts and PM2 restart adapter
 src/incidents.js   incident samples, acknowledgments, escalation and recovery budgets
 src/storage.js     SQLite archive, process lock and JSON recovery
@@ -233,6 +239,15 @@ test/*.test.js     monitor behavior, server, config/pm2/alerts/notifier units,
 24. Release with npm run release:prepare -- patch (or minor/major), review
     changes, test, commit with the required trailer, then npm run release:bundle.
     Only attach the listed artifacts to a release of the tested revision.
+
+25. Do not publish external service credentials or permit arbitrary MCP URLs
+    or commands. Agent inputs never carry logs. Require distinct keys. Keep
+    the administrator API restricted to validated limits and named test channels.
+    UTC service quality excludes missed, skipped and muted observations. Recheck
+    identity and mutes before repair and reset streaks on interrupted reads.
+26. Run npm run lint, npm run typecheck, npm run format:check and npm run check.
+    Test MCP against the official SDK dev dependency. Use the synthetic demo for
+    screenshots. Release assets include a production dependency SBOM.
 
 ## Platform gotchas
 

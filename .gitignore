@@ -23,3 +23,6 @@ coverage
 *.versions
 *.json.lock
 dist/
+
+*.settings
+*.hub

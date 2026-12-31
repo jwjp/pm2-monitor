@@ -1,6 +1,6 @@
 services:
   monitor:
-    image: jwjp/pm2-monitor:4.3.0
+    image: jwjp/pm2-monitor:5.0.0
     build: .
     init: true
     ports:

@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.0.0
+
+- Add read-only MCP tools, push agents, dependency probes and a Hub view.
+- Track monthly service levels, weekly changes and capacity review estimates.
+- Add administrator-only resource limits, audit history, rollback and channel tests.
+- Reset recovery streaks on process replacement and interrupted reads. Check SQLite at startup.
+- Package the CLI as @jwjp/pm2-monitor and add the CycloneDX dependency inventory, coverage, benchmarks, docs and container distribution.
+
 ## 4.3.0
 
 - Add monitoring readiness, sample expiry, required apps, disk and HTTP checks, resource anomaly detection, peer dashboards and calendar reports.

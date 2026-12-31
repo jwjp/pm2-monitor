@@ -1,13 +1,13 @@
 name: Publish container and documentation
 on:
   workflow_dispatch:
-  release:
-    types: [published]
+  workflow_call:
 permissions:
   contents: read
 concurrency: docs-and-container
 jobs:
   pages:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -25,6 +25,7 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
   container:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -37,7 +38,7 @@ jobs:
         run: |
           set -eu
           version=$(node -p "require('./package.json').version")
-          if [[ "$GITHUB_EVENT_NAME" == release ]]; then test "v$version" = "$GITHUB_REF_NAME"; fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" --jq .object.sha)" = "$GITHUB_SHA"
           image=ghcr.io/jwjp/pm2-monitor
           docker build -t "$image:$version" --label "org.opencontainers.image.source=https://github.com/jwjp/pm2-monitor" .
           docker run --rm --network none -e DRY_RUN=true "$image:$version" doctor

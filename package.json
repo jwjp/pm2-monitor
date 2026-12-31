@@ -49,9 +49,9 @@
     "node": ">=22"
   },
   "dependencies": {
-    "axios": "^1.22.0",
+    "axios": "^1.23.0",
     "dotenv": "^18.0.10",
-    "node-cron": "^4.6.0",
+    "node-cron": "^4.6.2",
     "nodemailer": "^11.4.1",
     "systeminformation": "^6.7.1"
   },

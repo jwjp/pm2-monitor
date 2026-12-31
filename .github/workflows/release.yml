@@ -50,3 +50,11 @@ jobs:
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
+  distribute:
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/distribute.yml
